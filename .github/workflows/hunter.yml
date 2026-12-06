@@ -27,7 +27,7 @@ jobs:
 
       - name: Run 5.4-hour hunt
         run: |
-          PYFILE=$(find . -maxdepth 2 -iname "*hunter*.py" | head -n 1)
+          PYFILE=$(find . -maxdepth 4 -iname "*hunter*.py" | head -n 1)
           echo "Spustam subor: $PYFILE"
           python -u "$PYFILE"
 
