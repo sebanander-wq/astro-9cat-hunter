@@ -26,7 +26,7 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Run 5.4-hour hunt
-        run: python -u Hunter.py
+        run: python -u hunter.py
 
       - name: Auto-save discoveries
         run: |
