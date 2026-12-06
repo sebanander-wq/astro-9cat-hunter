@@ -1,1 +1,6 @@
-
+astroquery
+lightkurve
+astropy
+scikit-learn
+pandas
+requests
