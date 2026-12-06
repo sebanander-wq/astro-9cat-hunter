@@ -26,7 +26,10 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Run 5.4-hour hunt
-        run: python -u hunter.py
+        run: |
+          PYFILE=$(find . -maxdepth 2 -iname "*hunter*.py" | head -n 1)
+          echo "Spustam subor: $PYFILE"
+          python -u "$PYFILE"
 
       - name: Auto-save discoveries
         run: |
