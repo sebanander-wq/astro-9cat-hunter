@@ -12,8 +12,10 @@ print(df_sso[["number_mp", "denomination", "ra", "dec", "g_mag"]].head(5).to_str
 
 print("=== 2. TEST GAIA DR3 KVAZARY A AKTIVNE GALAXIE (QSO / AGN) ===", flush=True)
 job_qso = Gaia.launch_job(
-    "SELECT TOP 15 source_id, ra, dec, phot_g_mean_mag, redshift_qsoc "
-    "FROM gaiadr3.qso_candidates WHERE redshift_qsoc > 2.5 AND phot_g_mean_mag < 18.5"
+    "SELECT TOP 15 g.source_id, g.ra, g.dec, g.phot_g_mean_mag, q.redshift_qsoc "
+    "FROM gaiadr3.qso_candidates AS q "
+    "JOIN gaiadr3.gaia_source AS g ON q.source_id = g.source_id "
+    "WHERE q.redshift_qsoc > 2.5 AND g.phot_g_mean_mag < 18.5"
 )
 df_qso = job_qso.get_results().to_pandas()
 print(df_qso.head(5).to_string(index=False), flush=True)
