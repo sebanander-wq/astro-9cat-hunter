@@ -1,29 +1,222 @@
 from datetime import datetime, timezone
 from pathlib import Path
+import random
+import time
+import warnings
+from astropy.coordinates import SkyCoord
+import astropy.units as u
 from astroquery.gaia import Gaia
+from astroquery.vizier import Vizier
 import numpy as np
 import pandas as pd
+import requests
 from sklearn.ensemble import IsolationForest
 
-print("=== 1. TEST GAIA DR3 (OFICIALNA KNIZNICA ASTROQUERY.GAIA) ===", flush=True)
+warnings.filterwarnings("ignore")
 Gaia.MAIN_GAIA_TABLE = "gaiadr3.gaia_source"
-job = Gaia.launch_job(
-    "SELECT TOP 500 source_id, ra, dec, bp_rp, parallax, phot_g_mean_mag, ruwe, pmra, pmdec "
-    "FROM gaiadr3.gaia_source "
-    "WHERE parallax > 0.5 AND phot_g_mean_mag < 14.5 AND ruwe > 2.8"
-)
-df = job.get_results().to_pandas().dropna()
-print(f"Stiahnutych {len(df)} anomalnych Gaia DR3 hviezd!", flush=True)
 
-df["vt"] = 4.74 * np.hypot(df["pmra"], df["pmdec"]) / df["parallax"]
-df["mg"] = df["phot_g_mean_mag"] + 5.0 * np.log10(df["parallax"] / 100.0)
-preds = IsolationForest(n_estimators=80, contamination=0.05, random_state=42).fit_predict(
-    df[["mg", "bp_rp", "ruwe", "vt"]].values
-)
-anom = df[preds == -1].head(5)
-print("=== 2. TOP 5 AI ANOMALII (ISOLATION FOREST) ===", flush=True)
-print(anom[["source_id", "ra", "dec", "phot_g_mean_mag", "ruwe", "vt"]].to_string(index=False), flush=True)
+OUT = Path("OBJEVY")
+(OUT / "NO_SIMBAD").mkdir(parents=True, exist_ok=True)
+(OUT / "SIMBAD_MATCH").mkdir(parents=True, exist_ok=True)
+V_SEEDS = OUT / "visited_gaia_seeds.txt"
 
-Path("OBJEVY").mkdir(exist_ok=True)
-anom.to_csv("OBJEVY/TEST_GAIA_AI_OK.csv", index=False)
-print("=== 3. ZAPIS DO OBJEVY/TEST_GAIA_AI_OK.csv HOTOVY ===", flush=True)
+visited = (
+    set(V_SEEDS.read_text(encoding="utf-8").splitlines())
+    if V_SEEDS.exists()
+    else set()
+)
+S = requests.Session()
+S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-GaiaAI/4.0"})
+
+KNOWN = (
+    "TOI-",
+    "KOI-",
+    "PLANET",
+    "EB*",
+    "V*",
+    "PULS",
+    "ELLIP",
+    "ROTV",
+    "ECL",
+    "SN",
+    "AGN",
+    "QSO",
+    "OPC",
+    "CL*",
+    "STREAM",
+    "PSR",
+    "NS*",
+    "BH",
+)
+STATS = {"stars": 0, "no_simbad": 0, "simbad_match": 0}
+
+
+def check_simbad_vsx(ra, dec, rad_arcsec=18.0):
+  deg_r = rad_arcsec / 3600.0
+  q = (
+      "SELECT TOP 3 main_id, otype FROM basic WHERE"
+      f" CONTAINS(POINT('ICRS',ra,dec),CIRCLE('ICRS',{ra:.6f},{dec:.6f},{deg_r:.6f}))=1"
+  )
+  sim_hit, sim_txt = False, ""
+  try:
+    r = S.post(
+        "https://unistra.fr",
+        data={
+            "request": "doQuery",
+            "lang": "adql",
+            "format": "csv",
+            "query": q,
+        },
+        timeout=8,
+    )
+    if r.status_code == 200:
+      lines = [l.strip() for l in r.text.strip().splitlines() if l.strip()]
+      if len(lines) > 1:
+        sim_hit = True
+        sim_txt = lines[1].replace('"', "")
+        if any(k in sim_txt.upper() for k in KNOWN):
+          return "KNOWN", sim_txt
+    else:
+      return "SIMBAD_MATCH", f"SIMBAD_HTTP_{r.status_code}"
+  except Exception:
+    return "SIMBAD_MATCH", "SIMBAD_RETRY"
+
+  try:
+    vz = Vizier(row_limit=3)
+    vz.TIMEOUT = 5
+    vres = vz.query_region(
+        SkyCoord(ra=ra * u.deg, dec=dec * u.deg),
+        radius=rad_arcsec * u.arcsec,
+        catalog=["B/vsx/vsx", "VII/294"],
+    )
+    if vres is not None and len(vres) > 0:
+      return "KNOWN", "VSX_OR_TOI"
+  except Exception:
+    pass
+  return ("NO_SIMBAD" if not sim_hit else "SIMBAD_MATCH"), (
+      "100%_NEW" if not sim_hit else sim_txt
+  )
+
+
+def save_gaia(row):
+  df = pd.DataFrame([row])
+  grp, kat = row["match_group"], row["category"]
+  df.to_csv(
+      OUT / f"GAIA_{grp}_ALL.csv",
+      mode="a",
+      header=not (OUT / f"GAIA_{grp}_ALL.csv").exists(),
+      index=False,
+  )
+  df.to_csv(
+      OUT / grp / f"GAIA_{grp}_{kat}.csv",
+      mode="a",
+      header=not (OUT / grp / f"GAIA_{grp}_{kat}.csv").exists(),
+      index=False,
+  )
+  if grp == "NO_SIMBAD":
+    STATS["no_simbad"] += 1
+    print(
+        f"  [GAIA NO_SIMBAD | {kat:<18}] {row['obj_id']:<24} |"
+        f" RA={row['ra']} DEC={row['dec']} | {row['metrics']}",
+        flush=True,
+    )
+  else:
+    STATS["simbad_match"] += 1
+
+
+print("=== OSTRY LOVEC GAIA DR3 + AI ANOMALIE SPUSTENY ===", flush=True)
+t0 = time.time()
+t_end = t0 + 5.2 * 3600.0
+
+for step in range(5000):
+  if time.time() >= t_end:
+    break
+  rng = random.Random(step * 104729 + int(time.time()))
+  r_start = rng.randint(1, 1800000000)
+  seed_key = f"RIDX_{r_start}"
+  if seed_key in visited:
+    continue
+  visited.add(seed_key)
+  with open(V_SEEDS, "a", encoding="utf-8") as f:
+    f.write(seed_key + "\n")
+
+  try:
+    query = (
+        "SELECT TOP 2500 source_id, ra, dec, bp_rp, parallax, phot_g_mean_mag,"
+        " ruwe, pmra, pmdec, radial_velocity_error FROM gaiadr3.gaia_source"
+        f" WHERE random_index BETWEEN {r_start} AND {r_start + 250000} AND"
+        " parallax > 0.25 AND phot_g_mean_mag < 15.8"
+    )
+    job = Gaia.launch_job(query)
+    df = job.get_results().to_pandas()
+    df = df.dropna(
+        subset=[
+            "ra",
+            "dec",
+            "bp_rp",
+            "parallax",
+            "phot_g_mean_mag",
+            "ruwe",
+            "pmra",
+            "pmdec",
+        ]
+    )
+    if len(df) < 30:
+      continue
+
+    STATS["stars"] += len(df)
+    df["vt"] = 4.74 * np.hypot(df["pmra"], df["pmdec"]) / df["parallax"]
+    df["mg"] = df["phot_g_mean_mag"] + 5.0 * np.log10(df["parallax"] / 100.0)
+    preds = IsolationForest(
+        n_estimators=100, contamination=0.01, random_state=42
+    ).fit_predict(df[["mg", "bp_rp", "ruwe", "vt"]].values)
+
+    for i, row in enumerate(df.itertuples()):
+      kat = None
+      rv_err = (
+          0.0
+          if pd.isna(getattr(row, "radial_velocity_error", np.nan))
+          else float(row.radial_velocity_error)
+      )
+      if row.ruwe > 3.2 and rv_err > 20.0:
+        kat = "ISOLATED_BH"
+      elif row.mg > 8.2 and row.bp_rp < 0.2 and row.vt > 260.0:
+        kat = "NEUTRON_STAR"
+      elif row.mg < -5.0 and row.bp_rp > 2.3:
+        kat = "RED_SUPERGIANT"
+      elif row.vt > 340.0 and row.ruwe < 1.35:
+        kat = "STELLAR_STREAM"
+      elif row.bp_rp < -0.3 and row.ruwe > 2.1:
+        kat = "AGN_CANDIDATE"
+      elif row.parallax > 1.5 and row.phot_g_mean_mag < 12.5 and row.vt < 15.0:
+        kat = "OPEN_CLUSTER"
+      elif preds[i] == -1:
+        kat = "ANOMALY_CANDIDATE"
+
+      if kat:
+        rad = 45.0 if kat in ("OPEN_CLUSTER", "STELLAR_STREAM") else 18.0
+        grp, det = check_simbad_vsx(float(row.ra), float(row.dec), rad)
+        if grp in ("NO_SIMBAD", "SIMBAD_MATCH"):
+          save_gaia({
+              "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+              "source": "GITHUB_GAIA_AI",
+              "category": kat,
+              "obj_id": f"Gaia DR3 {row.source_id}",
+              "ra": round(float(row.ra), 6),
+              "dec": round(float(row.dec), 6),
+              "visible_sk": float(row.dec) > -15.0,
+              "metrics": (
+                  f"G={row.phot_g_mean_mag:.1f}|Mg={row.mg:.1f}|RUWE={row.ruwe:.1f}|Vt={row.vt:.0f}"
+              ),
+              "match_group": grp,
+              "simbad_detail": det,
+          })
+  except Exception as e:
+    print(f"[INFO GAIA] {type(e).__name__}: {e}", flush=True)
+
+  mins = int((time.time() - t0) // 60)
+  print(
+      f"[GAIA {mins:>3}m] Hviezd: {STATS['stars']:,} | NO_SIMBAD:"
+      f" {STATS['no_simbad']} | SIMBAD_MATCH: {STATS['simbad_match']}",
+      flush=True,
+  )
