@@ -42,7 +42,7 @@ v_tics = (
 
 S = requests.Session()
 S.headers.update(
-    {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AstroHunter/2.0"}
+    {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AstroHunter/2.1"}
 )
 S.mount(
     "https://",
@@ -148,7 +148,10 @@ def classify_catalogs(ra, dec, rad_arcsec=18.0):
     return "NO_SIMBAD", "100%_NEW"
   return "SIMBAD_MATCH", sim_txt
 def scan_rubin_fink():
-  print("[FAZA A] Skenujem najnovsie tranzienty Vera C. Rubin / Fink...", flush=True)
+  print(
+      "[FAZA A] Skenujem najnovsie tranzienty Vera C. Rubin / Fink...",
+      flush=True,
+  )
   mapping = {
       "Unknown": "ANOMALY_CANDIDATE",
       "SN candidate": "SUPERNOVA",
@@ -216,11 +219,10 @@ def query_gaia_post(ra_deg, dec_deg):
   except Exception:
     pass
 
-  # Zaloha: CDS VizieR TAP v Strasburgu
   adql_vz = (
       'SELECT TOP 4000 "Source" AS source_id, "RA_ICRS" AS ra, "DE_ICRS" AS'
       ' dec, "BP-RP" AS bp_rp, "Plx" AS parallax, "Gmag" AS phot_g_mean_mag,'
-      ' "RUWE" AS ruwe, "pmRA" AS pmra, "pmDE" AS pmdec, "e_RV" AS'
+      ' "RUWE" AS ruwe, "pmRA" AS pmra, "pmDE" AS pmdec, 0.0 AS'
       ' radial_velocity_error FROM "I/355/gaiadr3" WHERE'
       f" CONTAINS(POINT('ICRS',\"RA_ICRS\",\"DE_ICRS\"),CIRCLE('ICRS',{ra_deg:.4f},{dec_deg:.4f},1.4))=1"
       ' AND "Plx" > 0.2 AND "Gmag" < 16.2'
@@ -326,13 +328,16 @@ def scan_gaia_field(idx):
 def scan_tess_mast_cone(idx):
   rng = random.Random(idx * 3571 + int(time.time()))
   ra0, dec0 = rng.uniform(0, 360), rng.uniform(-78, 78)
+  t_cone_start = time.time()
   try:
     sr = lk.search_lightcurve(
         f"{ra0:.3f} {dec0:.3f}", radius=1500, mission="TESS", author="SPOC"
     )
     if len(sr) == 0:
       return
-    for item in sr[:12]:
+    for item in sr[:10]:
+      if time.time() - t_cone_start > 45.0:
+        break
       tname = str(item.target_name).strip()
       with LOCK:
         if tname in v_tics:
@@ -423,4 +428,5 @@ for step in range(10000):
   )
 
 print("=== 5.25H BLOK DOKONCENY - UKLADAM DO REPOZITARA ===", flush=True)
+
 
