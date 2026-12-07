@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
@@ -23,18 +25,20 @@ jobs:
           python-version: '3.11'
 
       - name: Install astronomy libraries
-        run: pip install -r requirements.txt
-
-      - name: Run 5.4-hour hunt
         run: |
-          PYFILE=$(find . -maxdepth 4 -iname "*hunter*.py" | head -n 1)
-          echo "Spustam subor: $PYFILE"
-          python -u "$PYFILE"
+          python -m pip install --upgrade pip
+          pip install numpy pandas requests astropy astroquery lightkurve scikit-learn
+
+      - name: Run 5.3-hour hunt
+        run: python -u .github/workflows/hunter.py
 
       - name: Auto-save discoveries
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "AstroHunter Bot"
+          mkdir -p OBJEVY
           git add OBJEVY/
-          git diff --staged --quiet || git commit -m "New discoveries"
+          git diff --staged --quiet || git commit -m "New discoveries $(date -u +'%Y-%m-%d %H:%M UTC')"
+          git pull --rebase origin main || true
           git push
+
