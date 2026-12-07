@@ -5,7 +5,6 @@ import time
 import warnings
 from astropy.coordinates import SkyCoord
 import astropy.units as u
-from astroquery.mast import Observations
 from astroquery.vizier import Vizier
 import lightkurve as lk
 import numpy as np
@@ -15,7 +14,6 @@ from transitleastsquares import transitleastsquares
 from wotan import flatten
 
 warnings.filterwarnings("ignore")
-Observations.TIMEOUT = 15
 
 OUT = Path("OBJEVY")
 (OUT / "NO_SIMBAD").mkdir(parents=True, exist_ok=True)
@@ -28,7 +26,7 @@ visited = (
     else set()
 )
 S = requests.Session()
-S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-TLS/3.0"})
+S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-TLS/3.1"})
 KNOWN = (
     "TOI-",
     "KOI-",
@@ -123,7 +121,7 @@ def save_hit(row):
     )
 
 
-print("=== OSTRY LOVEC TESS (WOTAN + TLS + LOMB-SCARGLE) SPUSTENY ===", flush=True)
+print("=== OSTRY LOVEC TESS (LK + WOTAN + TLS) SPUSTENY ===", flush=True)
 t0 = time.time()
 t_end = t0 + 5.2 * 3600.0
 
@@ -133,23 +131,15 @@ for step in range(5000):
   rng = random.Random(step * 4099 + int(time.time()))
   ra0, dec0 = rng.uniform(0, 360), rng.uniform(-78, 78)
   try:
-    obs = Observations.query_criteria(
-        coordinates=SkyCoord(ra=ra0 * u.deg, dec=dec0 * u.deg),
-        radius=0.5 * u.deg,
-        obs_collection="TESS",
-        dataproduct_type="timeseries",
-        calib_level=3,
+    sr = lk.search_lightcurve(
+        f"{ra0:.3f} {dec0:.3f}", radius=1200, mission="TESS", author="SPOC"
     )
-    if obs is None or len(obs) == 0:
+    if len(sr) == 0:
       continue
-    prods = Observations.get_product_list(obs[:4])
-    lc_prods = Observations.filter_products(
-        prods, productSubGroupDescription="LC", extension="fits"
-    )
-    for row in lc_prods[:20]:
+    for item in sr[:15]:
       if time.time() >= t_end:
         break
-      tname = str(row["target_name"]).strip()
+      tname = str(item.target_name).strip()
       if tname in visited:
         continue
       visited.add(tname)
@@ -157,12 +147,7 @@ for step in range(5000):
         f.write(tname + "\n")
 
       try:
-        uri = str(row["dataURI"])
-        lc = (
-            lk.read(f"https://stsci.edu{uri}")
-            .remove_nans()
-            .normalize()
-        )
+        lc = item.download().remove_nans().normalize()
         if len(lc) < 500:
           continue
         STATS["curves"] += 1
@@ -231,7 +216,7 @@ for step in range(5000):
       except Exception:
         continue
   except Exception as e:
-    print(f"[INFO MAST] {type(e).__name__}", flush=True)
+    print(f"[INFO LK] {type(e).__name__}: {e}", flush=True)
 
   mins = int((time.time() - t0) // 60)
   print(
