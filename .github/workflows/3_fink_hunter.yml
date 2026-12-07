@@ -1,0 +1,47 @@
+name: 3 - Rubin & Fink Transients Hunter
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '*/30 * * * *'
+
+concurrency:
+  group: fink-rubin-hunter-group
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  fink-hunt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Fink & Astro libraries
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy pandas requests astropy astroquery
+
+      - name: Run Fink Rubin/ZTF live stream hunt
+        run: python -u .github/workflows/3_fink_hunter.py
+
+      - name: Save Fink discoveries
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "Fink-Rubin Bot"
+          mkdir -p OBJEVY
+          git add OBJEVY/
+          git diff --staged --quiet || git commit -m "Fink Rubin/ZTF discoveries $(date -u +'%Y-%m-%d %H:%M UTC')"
+          git pull --rebase origin main || true
+          git push
