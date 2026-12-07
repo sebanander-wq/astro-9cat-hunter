@@ -41,6 +41,7 @@ v_files = (
 )
 
 SESSION = requests.Session()
+SESSION.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
 SESSION.mount(
     "https://",
     HTTPAdapter(
@@ -229,6 +230,21 @@ GAIA_COLS = [
 
 
 def get_gaia_cdn_files():
+  found = []
+  try:
+    r = SESSION.get(GAIA_CDN, timeout=12)
+    if r.status_code == 200:
+      dirs = re.findall(r'href="(\d+-\d+/)"', r.text)
+      random.shuffle(dirs)
+      for d in dirs[:12]:
+        rd = SESSION.get(GAIA_CDN + d, timeout=10)
+        if rd.status_code == 200:
+          for fn in re.findall(r"GaiaSource_\d+-\d+\.csv\.gz", rd.text):
+            found.append(d + fn)
+  except Exception:
+    pass
+  return sorted(set(found))
+
   try:
     r = SESSION.get(GAIA_CDN, timeout=12)
     if r.status_code == 200:
