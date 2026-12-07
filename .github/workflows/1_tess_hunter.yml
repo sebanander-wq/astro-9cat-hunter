@@ -31,8 +31,7 @@ jobs:
       - name: Install NASA/MIT TESS libraries
         run: |
           python -m pip install --upgrade pip
-          pip install numpy pandas requests astropy astroquery lightkurve wotan transitleastsquares triceratops
-
+          pip install numpy pandas requests astropy astroquery lightkurve wotan transitleastsquares 
       - name: Run 5.2h TESS wotan+TLS+TRICERATOPS hunt
         run: python -u .github/workflows/1_tess_hunter.py
 
