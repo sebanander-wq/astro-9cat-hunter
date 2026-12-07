@@ -1,14 +1,13 @@
 import concurrent.futures
 from datetime import datetime, timezone
+from io import BytesIO, StringIO
 from pathlib import Path
 import random
+import re
 import threading
 import time
 from astropy.coordinates import SkyCoord
 import astropy.units as u
-from astroquery.gaia import Gaia
-from astroquery.mast import Catalogs, Observations
-from astroquery.simbad import Simbad
 from astroquery.vizier import Vizier
 import lightkurve as lk
 import numpy as np
@@ -27,18 +26,17 @@ for d in (OUT_DIR, DIR_NO_SIMBAD, DIR_SIMBAD_MATCH):
 CSV_NO_SIMBAD = OUT_DIR / "NO_SIMBAD_ALL_9CAT.csv"
 CSV_SIMBAD_MATCH = OUT_DIR / "SIMBAD_MATCH_ALL_9CAT.csv"
 VISITED_TICS = OUT_DIR / "visited_tics.txt"
-VISITED_FIELDS = OUT_DIR / "visited_fields.txt"
+VISITED_FILES = OUT_DIR / "visited_gaia_files.txt"
 
-Gaia.TIMEOUT, Observations.TIMEOUT, Catalogs.TIMEOUT = 8, 8, 8
 LOCK = threading.Lock()
 v_tics = (
     set(VISITED_TICS.read_text(encoding="utf-8").splitlines())
     if VISITED_TICS.exists()
     else set()
 )
-v_fields = (
-    set(VISITED_FIELDS.read_text(encoding="utf-8").splitlines())
-    if VISITED_FIELDS.exists()
+v_files = (
+    set(VISITED_FILES.read_text(encoding="utf-8").splitlines())
+    if VISITED_FILES.exists()
     else set()
 )
 
@@ -48,7 +46,7 @@ SESSION.mount(
     HTTPAdapter(
         pool_connections=64,
         pool_maxsize=64,
-        max_retries=Retry(total=1, backoff_factor=0.3),
+        max_retries=Retry(total=1, backoff_factor=0.2),
     ),
 )
 
@@ -72,6 +70,7 @@ KNOWN_OTYPES = (
     "NS*",
     "BH",
 )
+STATS = {"no_simbad": 0, "simbad_match": 0, "checked": 0}
 def save_hit(row):
   with LOCK:
     df = pd.DataFrame([row])
@@ -82,8 +81,9 @@ def save_hit(row):
       )
       kf = DIR_NO_SIMBAD / f"NO_SIMBAD_{kat}.csv"
       df.to_csv(kf, mode="a", header=not kf.exists(), index=False)
+      STATS["no_simbad"] += 1
       print(
-          f"[CLOUD NO_SIMBAD    | {kat:<18}] {row['obj_id']:<22} |"
+          f"[NO_SIMBAD    | {kat:<18}] {row['obj_id']:<22} |"
           f" RA={row['ra']:<9} DEC={row['dec']:<9} | {row['metrics']}",
           flush=True,
       )
@@ -96,29 +96,43 @@ def save_hit(row):
       )
       kf = DIR_SIMBAD_MATCH / f"SIMBAD_MATCH_{kat}.csv"
       df.to_csv(kf, mode="a", header=not kf.exists(), index=False)
+      STATS["simbad_match"] += 1
 
 
 def check_simbad_vsx(ra, dec, radius_arcsec=18.0):
-  c = SkyCoord(ra=ra * u.deg, dec=dec * u.deg, frame="icrs")
+  deg_r = radius_arcsec / 3600.0
   sim_hit, sim_txt = False, ""
   try:
-    sb = Simbad()
-    sb.add_votable_fields("otype")
-    sb.TIMEOUT = 4
-    res = sb.query_region(c, radius=radius_arcsec * u.arcsec)
-    if res is not None and len(res) > 0:
-      sim_hit = True
-      oid_col = "main_id" if "main_id" in res.colnames else res.colnames[0]
-      ot_col = "otype" if "otype" in res.colnames else res.colnames[-1]
-      sim_txt = f"{res[oid_col][0]} ({res[ot_col][0]})"
-      if any(k in sim_txt.upper() for k in KNOWN_OTYPES):
-        return "KNOWN", sim_txt
+    q = (
+        "SELECT TOP 3 main_id, otype FROM basic WHERE"
+        f" CONTAINS(POINT('ICRS',ra,dec),CIRCLE('ICRS',{ra:.6f},{dec:.6f},{deg_r:.6f}))=1"
+    )
+    r = SESSION.get(
+        "https://unistra.fr",
+        params={
+            "request": "doQuery",
+            "lang": "adql",
+            "format": "csv",
+            "query": q,
+        },
+        timeout=6,
+    )
+    if r.status_code == 200:
+      lines = [l.strip() for l in r.text.strip().splitlines() if l.strip()]
+      if len(lines) > 1:
+        sim_hit = True
+        sim_txt = lines[1].replace('"', "")
+        if any(k in sim_txt.upper() for k in KNOWN_OTYPES):
+          return "KNOWN", sim_txt
+    else:
+      return "SIMBAD_MATCH", "SIMBAD_HTTP_RETRY"
   except Exception:
-    return "ERR", ""
+    return "SIMBAD_MATCH", "SIMBAD_TIMEOUT_SAVED"
 
   try:
     vz = Vizier(row_limit=3)
     vz.TIMEOUT = 4
+    c = SkyCoord(ra=ra * u.deg, dec=dec * u.deg, frame="icrs")
     vres = vz.query_region(
         c, radius=radius_arcsec * u.arcsec, catalog=["B/vsx/vsx", "VII/294"]
     )
@@ -130,22 +144,20 @@ def check_simbad_vsx(ra, dec, radius_arcsec=18.0):
   return ("NO_SIMBAD" if not sim_hit else "SIMBAD_MATCH"), (
       "100%_NEW" if not sim_hit else sim_txt
   )
-def analyze_tess_row(row_info):
-  tic, data_url, sek = row_info
+def analyze_tess_tic(row_info):
+  tic, ra, dec, sek = row_info
   with LOCK:
     if tic in v_tics:
       return
     v_tics.add(tic)
+    STATS["checked"] += 1
     with open(VISITED_TICS, "a", encoding="utf-8") as f:
       f.write(tic + "\n")
   try:
-    r = SESSION.get(f"https://stsci.edu{data_url}", timeout=12)
-    if r.status_code != 200:
+    sr = lk.search_lightcurve(f"TIC {tic}", mission="TESS", sector=sek)
+    if len(sr) == 0:
       return
-    tmp = OUT_DIR / f"tmp_{tic}.fits"
-    tmp.write_bytes(r.content)
-    lc = lk.read(str(tmp)).remove_nans().normalize()
-    tmp.unlink(missing_ok=True)
+    lc = sr[0].download().remove_nans().normalize()
     if len(lc) < 400:
       return
     t, y = lc.time.value, lc.flux.value
@@ -185,16 +197,11 @@ def analyze_tess_row(row_info):
     if not kat:
       return
 
-    ra, dec = float(lc.meta.get("RA_OBJ", 0.0)), float(
-        lc.meta.get("DEC_OBJ", 0.0)
-    )
-    if ra == 0.0 and dec == 0.0:
-      return
     grp, det = check_simbad_vsx(ra, dec, 18.0)
     if grp in ("NO_SIMBAD", "SIMBAD_MATCH"):
       save_hit({
           "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-          "source": "CLOUD_TESS",
+          "source": "DIRECT_MIT_TESS",
           "category": kat,
           "obj_id": f"TIC {tic}",
           "ra": round(ra, 6),
@@ -206,28 +213,50 @@ def analyze_tess_row(row_info):
       })
   except Exception:
     pass
-def scan_gaia_field(idx):
-  rng = random.Random(idx + int(time.time()))
-  lg, bg = rng.uniform(0, 360), rng.uniform(-18, 18)
-  fk = f"GAL_{lg:.2f}_{bg:.2f}"
-  with LOCK:
-    if fk in v_fields:
-      return 0
-    v_fields.add(fk)
-    with open(VISITED_FIELDS, "a", encoding="utf-8") as f:
-      f.write(fk + "\n")
+GAIA_CDN = "https://esa.int"
+GAIA_COLS = [
+    "source_id",
+    "ra",
+    "dec",
+    "bp_rp",
+    "parallax",
+    "phot_g_mean_mag",
+    "ruwe",
+    "pmra",
+    "pmdec",
+    "radial_velocity_error",
+]
+
+
+def get_gaia_cdn_files():
   try:
-    g = SkyCoord(l=lg * u.deg, b=bg * u.deg, frame="galactic").icrs
-    tbl = Gaia.launch_job(
-        "SELECT TOP 5000"
-        " source_id,ra,dec,bp_rp,parallax,phot_g_mean_mag,ruwe,pmra,pmdec,radial_velocity_error"
-        " FROM gaiadr3.gaia_source WHERE"
-        f" CONTAINS(POINT('ICRS',ra,dec),CIRCLE('ICRS',{g.ra.deg:.4f},{g.dec.deg:.4f},1.5))=1"
-        " AND parallax > 0.15 AND phot_g_mean_mag < 16.5"
-    ).get_results()
-    if tbl is None or len(tbl) < 20:
+    r = SESSION.get(GAIA_CDN, timeout=12)
+    if r.status_code == 200:
+      files = re.findall(r"GaiaSource_\d+-\d+\.csv\.gz", r.text)
+      return sorted(set(files))
+  except Exception:
+    pass
+  return []
+
+
+def scan_gaia_direct_file(fname):
+  with LOCK:
+    if fname in v_files:
       return 0
-    df = tbl.to_pandas().dropna(
+    v_files.add(fname)
+    with open(VISITED_FILES, "a", encoding="utf-8") as f:
+      f.write(fname + "\n")
+  try:
+    resp = SESSION.get(GAIA_CDN + fname, timeout=20)
+    if resp.status_code != 200:
+      return 0
+    df = pd.read_csv(
+        BytesIO(resp.content),
+        compression="gzip",
+        comment="#",
+        usecols=GAIA_COLS,
+    )
+    df = df.dropna(
         subset=[
             "ra",
             "dec",
@@ -239,8 +268,11 @@ def scan_gaia_field(idx):
             "pmdec",
         ]
     )
+    df = df[(df["parallax"] > 0.15) & (df["phot_g_mean_mag"] < 16.5)]
     if len(df) < 20:
       return 0
+    with LOCK:
+      STATS["checked"] += len(df)
     df["vt"] = 4.74 * np.hypot(df["pmra"], df["pmdec"]) / df["parallax"]
     df["mg"] = df["phot_g_mean_mag"] + 5.0 * np.log10(df["parallax"] / 100.0)
     preds = IsolationForest(
@@ -272,7 +304,7 @@ def scan_gaia_field(idx):
         if grp in ("NO_SIMBAD", "SIMBAD_MATCH"):
           save_hit({
               "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-              "source": "CLOUD_GAIA_DR3",
+              "source": "DIRECT_GAIA_CDN",
               "category": kat,
               "obj_id": f"Gaia DR3 {r.source_id}",
               "ra": round(float(r.ra), 6),
@@ -287,18 +319,19 @@ def scan_gaia_field(idx):
     return len(df)
   except Exception:
     return 0
-def scan_rubin_fink_and_sso():
+def scan_vera_rubin_fink():
   for typ in [
       "Unknown",
       "SN candidate",
       "Solar System candidate",
       "Microlensing candidate",
       "AGN candidate",
+      "Early SN Ia candidate",
   ]:
     try:
       r = SESSION.post(
           "https://fink-portal.org",
-          json={"class": typ, "n": 150},
+          json={"class": typ, "n": 200},
           timeout=10,
       )
       if r.status_code == 200:
@@ -328,7 +361,7 @@ def scan_rubin_fink_and_sso():
           if grp in ("NO_SIMBAD", "SIMBAD_MATCH"):
             save_hit({
                 "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                "source": "CLOUD_RUBIN_FINK",
+                "source": "DIRECT_RUBIN_FINK",
                 "category": kat,
                 "obj_id": oid,
                 "ra": round(ra, 6),
@@ -340,88 +373,58 @@ def scan_rubin_fink_and_sso():
             })
     except Exception:
       pass
-
-  try:
-    rs = SESSION.get(
-        "https://esa.int",
-        params={
-            "request": "doQuery",
-            "lang": "adql",
-            "format": "json",
-            "query": (
-                "SELECT TOP 1000 source_id, AVG(ra), AVG(dec), AVG(g_mag),"
-                " (MAX(g_mag)-MIN(g_mag)) FROM gaiadr3.sso_observation WHERE"
-                " g_mag IS NOT NULL GROUP BY source_id HAVING"
-                " (MAX(g_mag)-MIN(g_mag)) > 1.4 AND COUNT(*) >= 8"
-            ),
-        },
-        timeout=20,
-    )
-    if rs.status_code == 200:
-      for row in rs.json().get("data", []):
-        ra, dec = float(row[1]), float(row[2])
-        grp, det = check_simbad_vsx(ra, dec, 18.0)
-        if grp in ("NO_SIMBAD", "SIMBAD_MATCH"):
-          save_hit({
-              "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-              "source": "CLOUD_GAIA_SSO",
-              "category": "ASTEROID_COMET",
-              "obj_id": f"GaiaSSO_{row[0]}",
-              "ra": round(ra, 6),
-              "dec": round(dec, 6),
-              "visible_sk": dec > -15.0,
-              "metrics": f"Mag={float(row[3]):.1f}|Amp={float(row[4]):.2f}m",
-              "match_group": grp,
-              "simbad_detail": det,
-          })
-  except Exception:
-    pass
 t0 = time.time()
 t_tess_end = t0 + 2.5 * 3600.0
 t_total_end = t0 + 5.4 * 3600.0
 
-print("=== CLOUD PHASE 1: TESS LIGHT CURVES (48 THREADS, 2.5h) ===", flush=True)
+print("=== FAZA 1: PRIAMY MIT TESS ARCHIV (24 VLAKIEN, 2.5h) ===", flush=True)
 sektory = list(range(1, 86))
 random.shuffle(sektory)
 for sek in sektory:
   if time.time() >= t_tess_end:
     break
   try:
-    obs = Observations.query_criteria(
-        collection="TESS",
-        dataproduct_type="timeseries",
-        sequence_number=sek,
-        t_exptime=120,
-    )
-    if obs is None or len(obs) == 0:
+    csv_url = f"https://mit.edu{sek:03d}_v1.csv"
+    resp = SESSION.get(csv_url, timeout=12)
+    if resp.status_code != 200:
       continue
-    prods = Observations.get_product_list(obs[:2500])
-    lc_prods = Observations.filter_products(
-        prods, productSubGroupDescription="LC", extension="fits"
-    )
+    df_t = pd.read_csv(StringIO(resp.text), comment="#")
+    tic_col = [c for c in df_t.columns if "TIC" in c.upper()][0]
+    ra_col = [c for c in df_t.columns if "RA" in c.upper()][0]
+    dec_col = [c for c in df_t.columns if "DEC" in c.upper()][0]
     ulohy = [
-        (str(r["target_name"]).lstrip("0"), str(r["dataURL"]), int(sek))
-        for r in lc_prods
-        if str(r["target_name"]).lstrip("0") not in v_tics
+        (str(r[tic_col]).strip(), float(r[ra_col]), float(r[dec_col]), int(sek))
+        for _, r in df_t.iterrows()
+        if str(r[tic_col]).strip() not in v_tics
     ]
     random.shuffle(ulohy)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=48) as ex:
-      list(ex.map(analyze_tess_row, ulohy[:1500]))
+    print(f"  [MIT TESS S{sek:03d}] Nacitanych {len(ulohy)} cielov...", flush=True)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=24) as ex:
+      list(ex.map(analyze_tess_tic, ulohy[:800]))
+    print(
+        f"  [STAV TESS] Preverenych: {STATS['checked']:,} | NO_SIMBAD:"
+        f" {STATS['no_simbad']} | SIMBAD_MATCH: {STATS['simbad_match']}",
+        flush=True,
+    )
   except Exception:
     continue
 
-print(
-    "=== CLOUD PHASE 2: GAIA DR3 + RUBIN/FINK + COMETS (16 THREADS, 2.9h) ===",
-    flush=True,
-)
-scan_rubin_fink_and_sso()
-celkom_gaia = 0
-for batch in range(0, 10000, 16):
+print("=== FAZA 2: PRIAMY GAIA DR3 CDN ARCHIV + RUBIN/FINK (2.9h) ===", flush=True)
+scan_vera_rubin_fink()
+gaia_files = [f for f in get_gaia_cdn_files() if f not in v_files]
+random.shuffle(gaia_files)
+print(f"  [GAIA CDN] Najdenych {len(gaia_files)} priamych .csv.gz balikov!", flush=True)
+
+for gf in gaia_files:
   if time.time() >= t_total_end:
     break
-  with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
-    res = list(ex.map(scan_gaia_field, range(batch, batch + 16)))
-  celkom_gaia += sum(res)
-  print(f"  [CLOUD GAIA] Checked stars: {celkom_gaia:,}", flush=True)
+  n_stars = scan_gaia_direct_file(gf)
+  if n_stars > 0:
+    print(
+        f"  [GAIA {gf}] +{n_stars:,} hviezd | Spolu preverenych:"
+        f" {STATS['checked']:,} | NO_SIMBAD: {STATS['no_simbad']} |"
+        f" SIMBAD_MATCH: {STATS['simbad_match']}",
+        flush=True,
+    )
 
-print("=== CLOUD RUN COMPLETE! RESULTS SAVED IN OBJEVY/ ===", flush=True)
+print("=== BLOK DOKONCENY! VYSLEDKY ULOZENE V OBJEVY/ ===", flush=True)
