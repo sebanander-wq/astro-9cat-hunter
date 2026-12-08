@@ -3,7 +3,10 @@ from pathlib import Path
 import random
 import time
 import warnings
-from astroquery.gaia import Gaia
+from astropy.coordinates import SkyCoord
+import astropy.units as u
+from astroquery.vizier import Vizier
+import numpy as np
 import pandas as pd
 import requests
 
@@ -12,203 +15,197 @@ warnings.filterwarnings("ignore")
 OUT = Path("OBJEVY")
 (OUT / "NO_SIMBAD").mkdir(parents=True, exist_ok=True)
 (OUT / "SIMBAD_MATCH").mkdir(parents=True, exist_ok=True)
-V_SSO = OUT / "visited_sso_qso.txt"
+V_FINK = OUT / "visited_fink_ids.txt"
 
 visited = (
-    set(V_SSO.read_text(encoding="utf-8").splitlines())
-    if V_SSO.exists()
+    set(V_FINK.read_text(encoding="utf-8").splitlines())
+    if V_FINK.exists()
     else set()
 )
 S = requests.Session()
-S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-SSO-QSO/4.0"})
-KNOWN = ("QSO", "AGN", "GALAXY", "BH", "PSR", "NS*", "PLANET", "COMET", "AST")
-STATS = {"checked": 0, "no_simbad": 0, "simbad_match": 0}
+S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-Fink/5.0"})
+
+FINK_API_URL = "https://fink-portal.org"
+SIMBAD_TAP_URL = "https://unistra.fr"
+
+FINK_CLASSES = [
+    ("Unknown", "UNKNOWN_TRANSIENT"),
+    ("SN candidate", "SUPERNOVA_CAND"),
+    ("Early SN Ia candidate", "EARLY_SN_IA"),
+    ("Kilonova candidate", "KILONOVA_CAND"),
+    ("Microlensing candidate", "MICROLENSING_CAND"),
+    ("Solar System MPC", "SSO_MPC"),
+    ("Solar System candidate", "SSO_CAND"),
+    ("AGN", "AGN_TRANSIENT"),
+    ("Cataclysmic Variable", "CV_TRANSIENT"),
+]
+
+KNOWN = (
+    "TOI-",
+    "KOI-",
+    "PLANET",
+    "EB*",
+    "V*",
+    "PULS",
+    "ELLIP",
+    "ROTV",
+    "ECL",
+    "SN",
+    "AGN",
+    "QSO",
+    "PSR",
+    "NS*",
+    "BH",
+    "CV*",
+)
+STATS = {"alerts": 0, "no_simbad": 0, "simbad_match": 0}
 
 
-def check_simbad(ra, dec):
-  deg_r = 18.0 / 3600.0
+def check_simbad_vsx(ra, dec, rad_arcsec=12.0):
+  deg_r = rad_arcsec / 3600.0
   q = (
       "SELECT TOP 3 main_id, otype FROM basic WHERE"
       f" CONTAINS(POINT('ICRS',ra,dec),CIRCLE('ICRS',{ra:.6f},{dec:.6f},{deg_r:.6f}))=1"
   )
+  sim_hit, sim_txt = False, ""
   try:
     r = S.post(
-        "https://unistra.fr",
+        SIMBAD_TAP_URL,
         data={
             "request": "doQuery",
             "lang": "adql",
             "format": "csv",
             "query": q,
         },
-        timeout=8,
+        timeout=10,
     )
-    if r.status_code == 200:
+    if r.status_code == 200 and "main_id" in r.text:
       lines = [l.strip() for l in r.text.strip().splitlines() if l.strip()]
       if len(lines) > 1:
-        txt = lines[1].replace('"', "")
-        if any(k in txt.upper() for k in KNOWN):
-          return "KNOWN", txt
-        return "SIMBAD_MATCH", txt
-      return "NO_SIMBAD", "100%_NEW"
+        sim_hit = True
+        sim_txt = lines[1].replace('"', "")
+        if any(k in sim_txt.upper() for k in KNOWN):
+          return "KNOWN", sim_txt
+    else:
+      return "SIMBAD_MATCH", f"SIMBAD_HTTP_{r.status_code}"
+  except Exception:
+    return "SIMBAD_MATCH", "SIMBAD_RETRY"
+
+  try:
+    vz = Vizier(row_limit=3)
+    vz.TIMEOUT = 6
+    vres = vz.query_region(
+        SkyCoord(ra=ra * u.deg, dec=dec * u.deg),
+        radius=rad_arcsec * u.arcsec,
+        catalog=["B/vsx/vsx", "VII/294"],
+    )
+    if vres is not None and len(vres) > 0:
+      return "KNOWN", "VSX_OR_TOI"
   except Exception:
     pass
-  return "SIMBAD_MATCH", "SIMBAD_RETRY"
+
+  return ("NO_SIMBAD" if not sim_hit else "SIMBAD_MATCH"), (
+      "100%_NEW" if not sim_hit else sim_txt
+  )
 
 
-def save_hit(row):
+def save_fink(row):
   df = pd.DataFrame([row])
   grp, kat = row["match_group"], row["category"]
-  df.to_csv(
-      OUT / f"SSO_QSO_{grp}_ALL.csv",
-      mode="a",
-      header=not (OUT / f"SSO_QSO_{grp}_ALL.csv").exists(),
-      index=False,
-  )
-  df.to_csv(
-      OUT / grp / f"SSO_QSO_{grp}_{kat}.csv",
-      mode="a",
-      header=not (OUT / grp / f"SSO_QSO_{grp}_{kat}.csv").exists(),
-      index=False,
-  )
+  all_file = OUT / f"FINK_{grp}_ALL.csv"
+  cat_file = OUT / grp / f"FINK_{grp}_{kat}.csv"
+  df.to_csv(all_file, mode="a", header=not all_file.exists(), index=False)
+  df.to_csv(cat_file, mode="a", header=not cat_file.exists(), index=False)
+
   if grp == "NO_SIMBAD":
     STATS["no_simbad"] += 1
     print(
-        f"  [NO_SIMBAD    | {kat:<18}] {row['obj_id']:<24} |"
+        f"  [FINK NO_SIMBAD    | {kat:<18}] {row['obj_id']:<18} |"
         f" RA={row['ra']} DEC={row['dec']} | {row['metrics']}",
         flush=True,
     )
   else:
     STATS["simbad_match"] += 1
+    print(
+        f"  [FINK SIMBAD_MATCH | {kat:<18}] {row['obj_id']:<18} |"
+        f" RA={row['ra']} DEC={row['dec']} | {row['metrics']}",
+        flush=True,
+    )
 
 
-print("=== MOTOR 3: 5.2H LOVEC GAIA SSO + QSO + NSS BINARIES SPUSTENY ===", flush=True)
+print(
+    "=== OSTRY LOVEC FINK / ZTF & RUBIN (72H+ CYKLUS: 5.5H BLOK) SPUSTENY ===",
+    flush=True,
+)
 t0 = time.time()
-t_end = t0 + 5.2 * 3600.0
+t_end = t0 + 5.5 * 3600.0
+rng = random.Random(int(time.time()))
 
-for step in range(5000):
-  if time.time() >= t_end:
-    break
-  rng = random.Random(step * 6151 + int(time.time()))
-  ra_lo = rng.uniform(0.0, 320.0)
-  ra_hi = ra_lo + 40.0
-
-  # 1. Necislovane asteroidy a komety v nahodnom pase RA
+while time.time() < t_end:
+  fink_cls, kat = rng.choice(FINK_CLASSES)
   try:
-    job_sso = Gaia.launch_job(
-        "SELECT TOP 120 source_id, denomination, epoch_utc, ra, dec, g_mag"
-        " FROM gaiadr3.sso_observation WHERE number_mp IS NULL AND ra"
-        f" BETWEEN {ra_lo:.2f} AND {ra_hi:.2f} AND g_mag < 20.0"
+    resp = S.post(
+        FINK_API_URL,
+        json={"class": fink_cls, "n": 100},
+        timeout=20,
     )
-    df_sso = job_sso.get_results().to_pandas()
-    STATS["checked"] += len(df_sso)
-    for r in df_sso.itertuples():
+    if resp.status_code != 200:
+      time.sleep(5)
+      continue
+
+    alerts = resp.json()
+    if not isinstance(alerts, list) or len(alerts) == 0:
+      time.sleep(4)
+      continue
+
+    for item in alerts:
       if time.time() >= t_end:
         break
-      oid = f"GaiaSSO_{r.source_id}"
-      if oid in visited:
+      oid = str(item.get("i:objectId", "")).strip()
+      if not oid or oid in visited:
         continue
       visited.add(oid)
-      with open(V_SSO, "a", encoding="utf-8") as f:
+      with open(V_FINK, "a", encoding="utf-8") as f:
         f.write(oid + "\n")
-      grp, det = check_simbad(float(r.ra), float(r.dec))
-      if grp in ("NO_SIMBAD", "SIMBAD_MATCH"):
-        save_hit({
-            "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "source": "GITHUB_GAIA_SSO",
-            "category": "ASTEROID_COMET",
-            "obj_id": f"{r.denomination} ({r.source_id})",
-            "ra": round(float(r.ra), 6),
-            "dec": round(float(r.dec), 6),
-            "visible_sk": float(r.dec) > -15.0,
-            "metrics": f"G={float(r.g_mag):.2f}|Epoch={r.epoch_utc}",
-            "match_group": grp,
-            "simbad_detail": det,
-        })
-  except Exception:
-    pass
 
-  # 2. Vzdialene kvazary a aktivne galaxie v nahodnom pase RA
-  try:
-    z_min = rng.uniform(2.0, 4.0)
-    job_qso = Gaia.launch_job(
-        "SELECT TOP 150 g.source_id, g.ra, g.dec, g.phot_g_mean_mag,"
-        " q.redshift_qsoc FROM gaiadr3.qso_candidates AS q JOIN"
-        " gaiadr3.gaia_source AS g ON q.source_id = g.source_id WHERE g.ra"
-        f" BETWEEN {ra_lo:.2f} AND {ra_hi:.2f} AND q.redshift_qsoc >"
-        f" {z_min:.2f} AND g.phot_g_mean_mag < 19.5"
-    )
-    df_qso = job_qso.get_results().to_pandas()
-    STATS["checked"] += len(df_qso)
-    for r in df_qso.itertuples():
-      if time.time() >= t_end:
-        break
-      oid = f"GaiaQSO_{r.source_id}"
-      if oid in visited:
+      STATS["alerts"] += 1
+      ra = float(item.get("i:ra", np.nan))
+      dec = float(item.get("i:dec", np.nan))
+      mag = float(item.get("i:magpsf", np.nan))
+      sn_prob = float(item.get("d:rf_snia_vs_nonia", 0.0) or 0.0)
+      kn_prob = float(item.get("d:rf_kn_vs_nonkn", 0.0) or 0.0)
+
+      if not np.isfinite(ra) or not np.isfinite(dec):
         continue
-      visited.add(oid)
-      with open(V_SSO, "a", encoding="utf-8") as f:
-        f.write(oid + "\n")
-      grp, det = check_simbad(float(r.ra), float(r.dec))
+
+      grp, det = check_simbad_vsx(ra, dec, rad_arcsec=12.0)
       if grp in ("NO_SIMBAD", "SIMBAD_MATCH"):
-        save_hit({
+        save_fink({
             "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "source": "GITHUB_GAIA_QSO",
-            "category": "AGN_CANDIDATE",
-            "obj_id": f"Gaia DR3 {r.source_id}",
-            "ra": round(float(r.ra), 6),
-            "dec": round(float(r.dec), 6),
-            "visible_sk": float(r.dec) > -15.0,
+            "source": "GITHUB_FINK_LIVE",
+            "category": kat,
+            "obj_id": oid,
+            "ra": round(ra, 6),
+            "dec": round(dec, 6),
+            "visible_sk": dec > -15.0,
             "metrics": (
-                f"G={float(r.phot_g_mean_mag):.2f}|z={float(r.redshift_qsoc):.3f}"
+                f"Mag={mag:.2f}|Class={fink_cls}|SN={sn_prob:.2f}|KN={kn_prob:.2f}"
             ),
             "match_group": grp,
             "simbad_detail": det,
         })
-  except Exception:
-    pass
+      time.sleep(0.25)
 
-  # 3. Kompaktni neviditelni spolocnici / cierne diery v nahodnom pase RA
-  try:
-    job_nss = Gaia.launch_job(
-        "SELECT TOP 150 g.source_id, g.ra, g.dec, g.phot_g_mean_mag, n.period,"
-        " n.semi_amplitude_primary FROM gaiadr3.nss_two_body_orbit AS n JOIN"
-        " gaiadr3.gaia_source AS g ON n.source_id = g.source_id WHERE g.ra"
-        f" BETWEEN {ra_lo:.2f} AND {ra_hi:.2f} AND n.semi_amplitude_primary >"
-        " 40.0 AND g.phot_g_mean_mag < 16.0"
-    )
-    df_nss = job_nss.get_results().to_pandas()
-    STATS["checked"] += len(df_nss)
-    for r in df_nss.itertuples():
-      if time.time() >= t_end:
-        break
-      oid = f"GaiaNSS_{r.source_id}"
-      if oid in visited:
-        continue
-      visited.add(oid)
-      with open(V_SSO, "a", encoding="utf-8") as f:
-        f.write(oid + "\n")
-      grp, det = check_simbad(float(r.ra), float(r.dec))
-      if grp in ("NO_SIMBAD", "SIMBAD_MATCH"):
-        save_hit({
-            "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "source": "GITHUB_GAIA_NSS",
-            "category": "ISOLATED_BH",
-            "obj_id": f"Gaia DR3 {r.source_id}",
-            "ra": round(float(r.ra), 6),
-            "dec": round(float(r.dec), 6),
-            "visible_sk": float(r.dec) > -15.0,
-            "metrics": (
-                f"G={float(r.phot_g_mean_mag):.2f}|P={float(r.period):.2f}d|K1={float(r.semi_amplitude_primary):.1f}km/s"
-            ),
-            "match_group": grp,
-            "simbad_detail": det,
-        })
-  except Exception:
-    pass
+  except Exception as e:
+    print(f"[INFO FINK] {type(e).__name__}: {e}", flush=True)
+    time.sleep(5)
 
   mins = int((time.time() - t0) // 60)
   print(
-      f"[MOTOR 3 {mins:>3}m] Preverenych: {STATS['checked']:,} | NO_SIMBAD:"
+      f"[FINK {mins:>3}m] Alertov: {STATS['alerts']:,} | NO_SIMBAD:"
       f" {STATS['no_simbad']} | SIMBAD_MATCH: {STATS['simbad_match']}",
       flush=True,
   )
+  time.sleep(3)
+
+print("=== BLOK FINK DOKONCENY - UKLADAM OBJEVY ===", flush=True)
