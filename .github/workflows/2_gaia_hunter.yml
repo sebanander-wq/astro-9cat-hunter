@@ -1,4 +1,4 @@
-name: 2 - Gaia DR3 & AI Anomalies Hunter
+name: 2 - Gaia DR3 & AI Anomalies Hunter (72h+ Auto-Cycle)
 
 on:
   workflow_dispatch:
@@ -15,7 +15,7 @@ permissions:
 jobs:
   gaia-hunt:
     runs-on: ubuntu-latest
-    timeout-minutes: 345
+    timeout-minutes: 350
 
     steps:
       - name: Checkout repository
@@ -33,14 +33,15 @@ jobs:
           python -m pip install --upgrade pip
           pip install numpy pandas requests astropy astroquery scikit-learn
 
-      - name: Run 5.2h Gaia DR3 AI hunt
+      - name: Run 5.5h Gaia DR3 AI hunt
         run: python -u .github/workflows/2_gaia_hunter.py
 
       - name: Save Gaia discoveries
+        if: always()
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "Gaia-AI Bot"
-          mkdir -p OBJEVY
+          mkdir -p OBJEVY/NO_SIMBAD OBJEVY/SIMBAD_MATCH
           git add OBJEVY/
           git diff --staged --quiet || git commit -m "Gaia DR3 discoveries $(date -u +'%Y-%m-%d %H:%M UTC')"
           git pull --rebase origin main || true
