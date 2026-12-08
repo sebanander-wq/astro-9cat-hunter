@@ -23,21 +23,21 @@ visited = (
     else set()
 )
 S = requests.Session()
-S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-Fink/5.0"})
+S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-ZTF-Live/10.0"})
 
-FINK_API_URL = "https://fink-portal.org"
+ALERCE_URL = "https://alerce.online"
 SIMBAD_TAP_URL = "https://unistra.fr"
 
-FINK_CLASSES = [
-    ("Unknown", "UNKNOWN_TRANSIENT"),
-    ("SN candidate", "SUPERNOVA_CAND"),
-    ("Early SN Ia candidate", "EARLY_SN_IA"),
-    ("Kilonova candidate", "KILONOVA_CAND"),
-    ("Microlensing candidate", "MICROLENSING_CAND"),
-    ("Solar System MPC", "SSO_MPC"),
-    ("Solar System candidate", "SSO_CAND"),
+ZTF_CLASSES = [
+    ("SNIa", "SUPERNOVA_IA"),
+    ("SNIbc", "SUPERNOVA_IBC"),
+    ("SNII", "SUPERNOVA_II"),
+    ("SLSN", "SUPERLUMINOUS_SN"),
     ("AGN", "AGN_TRANSIENT"),
-    ("Cataclysmic Variable", "CV_TRANSIENT"),
+    ("QSO", "QUASAR_LIVE"),
+    ("Blazar", "BLAZAR_LIVE"),
+    ("CV/Nova", "CV_NOVA"),
+    ("Periodic-Other", "PERIODIC_ANOMALY"),
 ]
 
 KNOWN = (
@@ -109,7 +109,7 @@ def check_simbad_vsx(ra, dec, rad_arcsec=12.0):
   )
 
 
-def save_fink(row):
+def save_hit(row):
   df = pd.DataFrame([row])
   grp, kat = row["match_group"], row["category"]
   all_file = OUT / f"FINK_{grp}_ALL.csv"
@@ -120,48 +120,55 @@ def save_fink(row):
   if grp == "NO_SIMBAD":
     STATS["no_simbad"] += 1
     print(
-        f"  [FINK NO_SIMBAD    | {kat:<18}] {row['obj_id']:<18} |"
+        f"  [ZTF NO_SIMBAD     | {kat:<18}] {row['obj_id']:<18} |"
         f" RA={row['ra']} DEC={row['dec']} | {row['metrics']}",
         flush=True,
     )
   else:
     STATS["simbad_match"] += 1
     print(
-        f"  [FINK SIMBAD_MATCH | {kat:<18}] {row['obj_id']:<18} |"
+        f"  [ZTF SIMBAD_MATCH  | {kat:<18}] {row['obj_id']:<18} |"
         f" RA={row['ra']} DEC={row['dec']} | {row['metrics']}",
         flush=True,
     )
 
 
-print(
-    "=== OSTRY LOVEC FINK / ZTF & RUBIN (72H+ CYKLUS: 5.5H BLOK) SPUSTENY ===",
-    flush=True,
-)
+print("=== OSTRY LOVEC ZTF / ALERCE (VOLNEJSI V10 | 5.5H) SPUSTENY ===", flush=True)
 t0 = time.time()
 t_end = t0 + 5.5 * 3600.0
 rng = random.Random(int(time.time()))
 
 while time.time() < t_end:
-  fink_cls, kat = rng.choice(FINK_CLASSES)
+  ztf_cls, kat = rng.choice(ZTF_CLASSES)
+  page = rng.randint(1, 45)
   try:
-    resp = S.post(
-        FINK_API_URL,
-        json={"class": fink_cls, "n": 100},
+    resp = S.get(
+        ALERCE_URL,
+        params={
+            "classifier": "lc_classifier",
+            "class": ztf_cls,
+            "probability": 0.60,
+            "ndet": 3,
+            "page_size": 50,
+            "page": page,
+            "order_by": "lastmjd",
+            "order_mode": "DESC",
+        },
         timeout=20,
     )
     if resp.status_code != 200:
-      time.sleep(5)
-      continue
-
-    alerts = resp.json()
-    if not isinstance(alerts, list) or len(alerts) == 0:
       time.sleep(4)
       continue
 
-    for item in alerts:
+    items = resp.json().get("items", [])
+    if not items:
+      time.sleep(3)
+      continue
+
+    for item in items:
       if time.time() >= t_end:
         break
-      oid = str(item.get("i:objectId", "")).strip()
+      oid = str(item.get("oid", "")).strip()
       if not oid or oid in visited:
         continue
       visited.add(oid)
@@ -169,43 +176,41 @@ while time.time() < t_end:
         f.write(oid + "\n")
 
       STATS["alerts"] += 1
-      ra = float(item.get("i:ra", np.nan))
-      dec = float(item.get("i:dec", np.nan))
-      mag = float(item.get("i:magpsf", np.nan))
-      sn_prob = float(item.get("d:rf_snia_vs_nonia", 0.0) or 0.0)
-      kn_prob = float(item.get("d:rf_kn_vs_nonkn", 0.0) or 0.0)
+      ra = float(item.get("meanra", np.nan))
+      dec = float(item.get("meandec", np.nan))
+      prob = float(item.get("probability", 0.0) or 0.0)
+      ndet = int(item.get("ndet", 0) or 0)
 
-      if not np.isfinite(ra) or not np.isfinite(dec):
+      if not np.isfinite(ra) or not np.isfinite(dec) or ndet < 3:
         continue
 
       grp, det = check_simbad_vsx(ra, dec, rad_arcsec=12.0)
       if grp in ("NO_SIMBAD", "SIMBAD_MATCH"):
-        save_fink({
+        save_hit({
             "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "source": "GITHUB_FINK_LIVE",
+            "source": "GITHUB_ZTF_ALERCE",
             "category": kat,
             "obj_id": oid,
             "ra": round(ra, 6),
             "dec": round(dec, 6),
             "visible_sk": dec > -15.0,
-            "metrics": (
-                f"Mag={mag:.2f}|Class={fink_cls}|SN={sn_prob:.2f}|KN={kn_prob:.2f}"
-            ),
+            "metrics": f"Class={ztf_cls}|Prob={prob:.2f}|Ndet={ndet}",
             "match_group": grp,
             "simbad_detail": det,
         })
-      time.sleep(0.25)
+      time.sleep(0.18)
 
   except Exception as e:
-    print(f"[INFO FINK] {type(e).__name__}: {e}", flush=True)
+    print(f"[INFO ZTF] {type(e).__name__}: {e}", flush=True)
     time.sleep(5)
 
   mins = int((time.time() - t0) // 60)
   print(
-      f"[FINK {mins:>3}m] Alertov: {STATS['alerts']:,} | NO_SIMBAD:"
+      f"[ZTF {mins:>3}m] Alertov: {STATS['alerts']:,} | NO_SIMBAD:"
       f" {STATS['no_simbad']} | SIMBAD_MATCH: {STATS['simbad_match']}",
       flush=True,
   )
-  time.sleep(3)
+  time.sleep(2)
 
-print("=== BLOK FINK DOKONCENY - UKLADAM OBJEVY ===", flush=True)
+print("=== BLOK ZTF DOKONCENY - UKLADAM OBJEVY ===", flush=True)
+
