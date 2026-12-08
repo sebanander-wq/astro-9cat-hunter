@@ -1,4 +1,4 @@
-name: 3 - Fink ZTF & Rubin Transients Hunter (72h+ Auto-Cycle)
+name: 3 - ZTF & Rubin Live Transients Hunter (72h+ Auto-Cycle)
 
 on:
   workflow_dispatch:
@@ -28,21 +28,23 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install Fink & Astro libraries
+      - name: Install ZTF & Astro libraries
         run: |
           python -m pip install --upgrade pip
           pip install numpy pandas requests astropy astroquery
 
-      - name: Run 5.5h Fink live stream hunt
+      - name: Run 5.5h ZTF/ALeRCE live stream hunt
         run: python -u .github/workflows/3_fink_hunter.py
 
-      - name: Save Fink discoveries
+      - name: Save ZTF discoveries
         if: always()
         run: |
           git config --local user.email "action@github.com"
-          git config --local user.name "Fink-Rubin Bot"
+          git config --local user.name "ZTF-Rubin Bot"
           mkdir -p OBJEVY/NO_SIMBAD OBJEVY/SIMBAD_MATCH
           git add OBJEVY/
-          git diff --staged --quiet || git commit -m "Fink ZTF/Rubin discoveries $(date -u +'%Y-%m-%d %H:%M UTC')"
-          git pull --rebase origin main || true
-          git push
+          git diff --staged --quiet || git commit -m "ZTF/ALeRCE discoveries $(date -u +'%Y-%m-%d %H:%M UTC')"
+          for i in 1 2 3 4 5; do
+            git pull --rebase origin main && git push && break || sleep $((RANDOM % 10 + 3))
+          done
+
