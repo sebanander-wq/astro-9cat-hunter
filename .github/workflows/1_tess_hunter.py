@@ -26,7 +26,7 @@ visited = (
     else set()
 )
 S = requests.Session()
-S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-TESS-Valid/9.0"})
+S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-TESS-Verified/11.0"})
 
 SIMBAD_TAP_URL = "https://unistra.fr"
 KNOWN = (
@@ -56,29 +56,35 @@ def check_simbad_vsx(ra, dec, rad_arcsec=15.0):
       "SELECT TOP 3 main_id, otype FROM basic WHERE"
       f" CONTAINS(POINT('ICRS',ra,dec),CIRCLE('ICRS',{ra:.6f},{dec:.6f},{deg_r:.6f}))=1"
   )
-  sim_hit, sim_txt = False, ""
-  try:
-    r = S.post(
-        SIMBAD_TAP_URL,
-        data={
-            "request": "doQuery",
-            "lang": "adql",
-            "format": "csv",
-            "query": q,
-        },
-        timeout=10,
-    )
-    if r.status_code == 200 and "main_id" in r.text:
-      lines = [l.strip() for l in r.text.strip().splitlines() if l.strip()]
-      if len(lines) > 1:
-        sim_hit = True
-        sim_txt = lines[1].replace('"', "")
-        if any(k in sim_txt.upper() for k in KNOWN):
-          return "KNOWN", sim_txt
-    else:
-      return "SIMBAD_MATCH", f"SIMBAD_HTTP_{r.status_code}"
-  except Exception:
-    return "SIMBAD_MATCH", "SIMBAD_RETRY"
+  sim_hit, sim_txt, verified = False, "", False
+
+  for attempt in range(3):
+    try:
+      r = S.post(
+          SIMBAD_TAP_URL,
+          data={
+              "request": "doQuery",
+              "lang": "adql",
+              "format": "csv",
+              "query": q,
+          },
+          timeout=12,
+      )
+      if r.status_code == 200 and "main_id" in r.text:
+        verified = True
+        lines = [l.strip() for l in r.text.strip().splitlines() if l.strip()]
+        if len(lines) > 1:
+          sim_hit = True
+          sim_txt = lines[1].replace('"', "")
+          if any(k in sim_txt.upper() for k in KNOWN):
+            return "KNOWN", sim_txt
+        break
+      time.sleep(2.0 * (attempt + 1))
+    except Exception:
+      time.sleep(2.0 * (attempt + 1))
+
+  if not verified:
+    return "SKIP", "UNVERIFIED"
 
   try:
     vz = Vizier(row_limit=3)
@@ -122,7 +128,7 @@ def save_tess(row):
     )
 
 
-print("=== VEDECKY LOVEC TESS (OPTIMALNY PRAH V9 | 5.5H BLOK) SPUSTENY ===", flush=True)
+print("=== OVERENY LOVEC TESS (V11 | 5.5H BLOK) SPUSTENY ===", flush=True)
 t0 = time.time()
 t_end = t0 + 5.5 * 3600.0
 rng = random.Random(int(time.time()))
@@ -169,7 +175,6 @@ while time.time() < t_end:
         ra = float(obs[i]["s_ra"])
         dec = float(obs[i]["s_dec"])
 
-        # Najnizsi este validny prah: LSpow >= 0.25 a SDE >= 6.0 (min. 2 zakryty)
         freq = np.linspace(0.11, 15.0, 2500)
         power = LombScargle(t_arr, y_arr).power(freq)
         max_p = float(np.max(power))
@@ -215,6 +220,7 @@ while time.time() < t_end:
                 "match_group": grp,
                 "simbad_detail": det,
             })
+          time.sleep(0.8)
 
       except Exception:
         pass
@@ -232,4 +238,5 @@ while time.time() < t_end:
     time.sleep(3)
 
 print("=== BLOK TESS DOKONCENY - UKLADAM OBJEVY ===", flush=True)
+
 
