@@ -26,7 +26,9 @@ visited = (
     else set()
 )
 S = requests.Session()
-S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-TLS/3.1"})
+S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-TLS/3.2"})
+
+SIMBAD_TAP_URL = "https://unistra.fr"
 KNOWN = (
     "TOI-",
     "KOI-",
@@ -52,16 +54,16 @@ def check_simbad_vsx(ra, dec):
   sim_hit, sim_txt = False, ""
   try:
     r = S.post(
-        "https://unistra.fr",
+        SIMBAD_TAP_URL,
         data={
             "request": "doQuery",
             "lang": "adql",
             "format": "csv",
             "query": q,
         },
-        timeout=8,
+        timeout=10,
     )
-    if r.status_code == 200:
+    if r.status_code == 200 and "main_id" in r.text:
       lines = [l.strip() for l in r.text.strip().splitlines() if l.strip()]
       if len(lines) > 1:
         sim_hit = True
@@ -75,7 +77,7 @@ def check_simbad_vsx(ra, dec):
 
   try:
     vz = Vizier(row_limit=3)
-    vz.TIMEOUT = 5
+    vz.TIMEOUT = 6
     vres = vz.query_region(
         SkyCoord(ra=ra * u.deg, dec=dec * u.deg),
         radius=18.0 * u.arcsec,
@@ -85,6 +87,7 @@ def check_simbad_vsx(ra, dec):
       return "KNOWN", "VSX_OR_TOI"
   except Exception:
     pass
+
   return ("NO_SIMBAD" if not sim_hit else "SIMBAD_MATCH"), (
       "100%_NEW" if not sim_hit else sim_txt
   )
@@ -93,18 +96,11 @@ def check_simbad_vsx(ra, dec):
 def save_hit(row):
   df = pd.DataFrame([row])
   grp, kat = row["match_group"], row["category"]
-  df.to_csv(
-      OUT / f"TESS_{grp}_ALL.csv",
-      mode="a",
-      header=not (OUT / f"TESS_{grp}_ALL.csv").exists(),
-      index=False,
-  )
-  df.to_csv(
-      OUT / grp / f"TESS_{grp}_{kat}.csv",
-      mode="a",
-      header=not (OUT / grp / f"TESS_{grp}_{kat}.csv").exists(),
-      index=False,
-  )
+  all_file = OUT / f"TESS_{grp}_ALL.csv"
+  cat_file = OUT / grp / f"TESS_{grp}_{kat}.csv"
+  df.to_csv(all_file, mode="a", header=not all_file.exists(), index=False)
+  df.to_csv(cat_file, mode="a", header=not cat_file.exists(), index=False)
+
   if grp == "NO_SIMBAD":
     STATS["no_simbad"] += 1
     print(
@@ -121,11 +117,14 @@ def save_hit(row):
     )
 
 
-print("=== OSTRY LOVEC TESS (LK + WOTAN + TLS) SPUSTENY ===", flush=True)
+print(
+    "=== OSTRY LOVEC TESS (72H+ CYKLUS: 5.5H BLOK) SPUSTENY ===",
+    flush=True,
+)
 t0 = time.time()
-t_end = t0 + 5.2 * 3600.0
+t_end = t0 + 5.5 * 3600.0
 
-for step in range(5000):
+for step in range(8000):
   if time.time() >= t_end:
     break
   rng = random.Random(step * 4099 + int(time.time()))
@@ -181,12 +180,12 @@ for step in range(5000):
         odd_even = float(res.odd_even_mismatch)
 
         kat, met = None, ""
-        if sde > 8.0 and 0.0003 <= depth <= 0.035 and odd_even < 3.0:
+        if sde > 7.5 and 0.0003 <= depth <= 0.035 and odd_even < 3.0:
           kat, met = (
               "CTOI_CANDIDATE",
               f"TLS_P={per:.4f}d|SDE={sde:.1f}|Depth={depth*100:.2f}%",
           )
-        elif sde > 9.5 and depth > 0.035:
+        elif sde > 9.0 and depth > 0.035:
           kat, met = (
               "EB_CANDIDATE",
               f"TLS_P={per:.4f}d|SDE={sde:.1f}|Depth={depth*100:.1f}%",
@@ -224,3 +223,5 @@ for step in range(5000):
       f" {STATS['no_simbad']} | SIMBAD_MATCH: {STATS['simbad_match']}",
       flush=True,
   )
+
+print("=== BLOK TESS DOKONCENY - UKLADAM OBJEVY ===", flush=True)
