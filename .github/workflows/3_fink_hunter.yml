@@ -1,9 +1,9 @@
-name: 3 - Rubin & Fink Transients Hunter
+name: 3 - Fink ZTF & Rubin Transients Hunter (72h+ Auto-Cycle)
 
 on:
   workflow_dispatch:
   schedule:
-    - cron: '*/30 * * * *'
+    - cron: '40 */6 * * *'
 
 concurrency:
   group: fink-rubin-hunter-group
@@ -15,7 +15,7 @@ permissions:
 jobs:
   fink-hunt:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 350
 
     steps:
       - name: Checkout repository
@@ -33,15 +33,16 @@ jobs:
           python -m pip install --upgrade pip
           pip install numpy pandas requests astropy astroquery
 
-      - name: Run Fink Rubin/ZTF live stream hunt
+      - name: Run 5.5h Fink live stream hunt
         run: python -u .github/workflows/3_fink_hunter.py
 
       - name: Save Fink discoveries
+        if: always()
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "Fink-Rubin Bot"
-          mkdir -p OBJEVY
+          mkdir -p OBJEVY/NO_SIMBAD OBJEVY/SIMBAD_MATCH
           git add OBJEVY/
-          git diff --staged --quiet || git commit -m "Fink Rubin/ZTF discoveries $(date -u +'%Y-%m-%d %H:%M UTC')"
+          git diff --staged --quiet || git commit -m "Fink ZTF/Rubin discoveries $(date -u +'%Y-%m-%d %H:%M UTC')"
           git pull --rebase origin main || true
           git push
