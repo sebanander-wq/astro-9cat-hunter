@@ -26,7 +26,7 @@ visited = (
     else set()
 )
 S = requests.Session()
-S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-TESS-Sci/8.0"})
+S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-TESS-Valid/9.0"})
 
 SIMBAD_TAP_URL = "https://unistra.fr"
 KNOWN = (
@@ -86,7 +86,7 @@ def check_simbad_vsx(ra, dec, rad_arcsec=15.0):
     vres = vz.query_region(
         SkyCoord(ra=ra * u.deg, dec=dec * u.deg),
         radius=rad_arcsec * u.arcsec,
-        catalog=["B/vsx/vsx", "VII/294", "IV/39"],
+        catalog=["B/vsx/vsx", "VII/294"],
     )
     if vres is not None and len(vres) > 0:
       return "KNOWN", "VSX_OR_TOI"
@@ -122,7 +122,7 @@ def save_tess(row):
     )
 
 
-print("=== VEDECKY LOVEC TESS (5.5H BLOK) SPUSTENY ===", flush=True)
+print("=== VEDECKY LOVEC TESS (OPTIMALNY PRAH V9 | 5.5H BLOK) SPUSTENY ===", flush=True)
 t0 = time.time()
 t_end = t0 + 5.5 * 3600.0
 rng = random.Random(int(time.time()))
@@ -156,28 +156,31 @@ while time.time() < t_end:
         if len(sr) == 0:
           continue
         lc = sr[0].download().remove_nans().remove_outliers(sigma=5.0).normalize()
-        if len(lc.flux) < 400:
+        if len(lc.flux) < 350:
           continue
 
         STATS["checked"] += 1
         t_arr = np.asarray(lc.time.value, dtype=float)
         y_arr = np.asarray(lc.flux.value, dtype=float)
         baseline = float(np.max(t_arr) - np.min(t_arr))
-        if baseline < 10.0:
+        if baseline < 8.0:
           continue
 
         ra = float(obs[i]["s_ra"])
         dec = float(obs[i]["s_dec"])
 
-        freq = np.linspace(0.11, 15.0, 3000)
+        # Najnizsi este validny prah: LSpow >= 0.25 a SDE >= 6.0 (min. 2 zakryty)
+        freq = np.linspace(0.11, 15.0, 2500)
         power = LombScargle(t_arr, y_arr).power(freq)
         max_p = float(np.max(power))
         best_per = float(1.0 / freq[np.argmax(power)])
-        amp_pct = float((np.percentile(y_arr, 98) - np.percentile(y_arr, 2)) * 100.0)
+        amp_pct = float(
+            (np.percentile(y_arr, 98) - np.percentile(y_arr, 2)) * 100.0
+        )
         is_artifact_per = (6.6 <= best_per <= 7.1) or (13.3 <= best_per <= 14.1)
 
         bls = BoxLeastSquares(t_arr, y_arr)
-        periods = np.linspace(0.4, min(8.5, baseline / 3.0), 500)
+        periods = np.linspace(0.4, min(9.5, baseline / 2.2), 450)
         res_bls = bls.power(periods, 0.08)
         bls_p = np.asarray(res_bls.power, dtype=float)
         sde = float((np.max(bls_p) - np.mean(bls_p)) / (np.std(bls_p) + 1e-9))
@@ -186,12 +189,12 @@ while time.time() < t_end:
         n_transits = int(baseline / bls_per)
 
         kat, metrics = None, ""
-        if sde >= 8.0 and n_transits >= 3 and 400 <= depth_ppm <= 150000:
+        if sde >= 6.0 and n_transits >= 2 and 300 <= depth_ppm <= 180000:
           kat = "TRANSIT_OR_EB"
           metrics = (
               f"SDE={sde:.1f}|P={bls_per:.4f}d|Ntr={n_transits}|Depth={depth_ppm:.0f}ppm|Sec={sector}"
           )
-        elif max_p >= 0.42 and amp_pct >= 0.30 and not is_artifact_per:
+        elif max_p >= 0.25 and amp_pct >= 0.20 and not is_artifact_per:
           kat = "PERIODIC_VAR"
           metrics = (
               f"LSpow={max_p:.2f}|P={best_per:.4f}d|Amp={amp_pct:.2f}%|Sec={sector}"
