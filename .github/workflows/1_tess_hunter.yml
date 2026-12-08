@@ -1,4 +1,4 @@
-name: 1 - NASA TESS Lightcurve Hunter (72h+ Auto-Cycle)
+name: 1 - NASA TESS Lightcurve & Transit Hunter (72h+ Auto-Cycle)
 
 on:
   workflow_dispatch:
@@ -40,10 +40,11 @@ jobs:
         if: always()
         run: |
           git config --local user.email "action@github.com"
-          git config --local user.name "TESS-Hunter Bot"
+          git config --local user.name "TESS-Bot"
           mkdir -p OBJEVY/NO_SIMBAD OBJEVY/SIMBAD_MATCH
           git add OBJEVY/
           git diff --staged --quiet || git commit -m "TESS discoveries $(date -u +'%Y-%m-%d %H:%M UTC')"
-          git pull --rebase origin main || true
-          git push
+          for i in 1 2 3 4 5; do
+            git pull --rebase origin main && git push && break || sleep $((RANDOM % 10 + 3))
+          done
 
