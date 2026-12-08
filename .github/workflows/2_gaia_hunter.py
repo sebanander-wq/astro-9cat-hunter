@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 from pathlib import Path
 import random
+import sys
 import time
 import warnings
 from astropy.coordinates import SkyCoord
@@ -13,20 +14,26 @@ import requests
 from sklearn.ensemble import IsolationForest
 
 warnings.filterwarnings("ignore")
-Gaia.MAIN_GAIA_TABLE = "gaiadr3.gaia_source"
+
+MODE = sys.argv[1].lower() if len(sys.argv) > 1 else "bright"
+MAG_SQL = (
+    "phot_g_mean_mag < 16.0"
+    if MODE == "bright"
+    else "phot_g_mean_mag BETWEEN 16.0 AND 19.3"
+)
 
 OUT = Path("OBJEVY")
 (OUT / "NO_SIMBAD").mkdir(parents=True, exist_ok=True)
 (OUT / "SIMBAD_MATCH").mkdir(parents=True, exist_ok=True)
-V_SEEDS = OUT / "visited_gaia_seeds.txt"
+V_GAIA = OUT / f"visited_gaia_{MODE}.txt"
 
 visited = (
-    set(V_SEEDS.read_text(encoding="utf-8").splitlines())
-    if V_SEEDS.exists()
+    set(V_GAIA.read_text(encoding="utf-8").splitlines())
+    if V_GAIA.exists()
     else set()
 )
 S = requests.Session()
-S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-GaiaAI/4.2"})
+S.headers.update({"User-Agent": f"Mozilla/5.0 AstroHunter-Gaia-{MODE}/10.0"})
 
 SIMBAD_TAP_URL = "https://unistra.fr"
 KNOWN = (
@@ -42,17 +49,15 @@ KNOWN = (
     "SN",
     "AGN",
     "QSO",
-    "OPC",
-    "CL*",
-    "STREAM",
     "PSR",
     "NS*",
     "BH",
+    "CV*",
 )
-STATS = {"stars": 0, "no_simbad": 0, "simbad_match": 0}
+STATS = {"rows": 0, "no_simbad": 0, "simbad_match": 0}
 
 
-def check_simbad_vsx(ra, dec, rad_arcsec=18.0):
+def check_simbad_vsx(ra, dec, rad_arcsec=10.0):
   deg_r = rad_arcsec / 3600.0
   q = (
       "SELECT TOP 3 main_id, otype FROM basic WHERE"
@@ -111,119 +116,111 @@ def save_gaia(row):
   if grp == "NO_SIMBAD":
     STATS["no_simbad"] += 1
     print(
-        f"  [GAIA NO_SIMBAD    | {kat:<18}] {row['obj_id']:<24} |"
+        f"  [GAIA NO_SIMBAD    | {kat:<18}] {row['obj_id']:<28} |"
         f" RA={row['ra']} DEC={row['dec']} | {row['metrics']}",
         flush=True,
     )
   else:
     STATS["simbad_match"] += 1
     print(
-        f"  [GAIA SIMBAD_MATCH | {kat:<18}] {row['obj_id']:<24} |"
+        f"  [GAIA SIMBAD_MATCH | {kat:<18}] {row['obj_id']:<28} |"
         f" RA={row['ra']} DEC={row['dec']} | {row['metrics']}",
         flush=True,
     )
 
 
 print(
-    "=== OSTRY LOVEC GAIA DR3 + AI (72H+ CYKLUS: 5.5H BLOK) SPUSTENY ===",
+    f"=== OSTRY LOVEC GAIA DR3 [{MODE.upper()}] (VOLNEJSI V10 | 5.5H) SPUSTENY ===",
     flush=True,
 )
 t0 = time.time()
 t_end = t0 + 5.5 * 3600.0
+rng = random.Random(int(time.time()) + (100 if MODE == "faint" else 0))
 
-for step in range(8000):
-  if time.time() >= t_end:
-    break
-  rng = random.Random(step * 104729 + int(time.time()))
-  r_start = rng.randint(1, 1800000000)
-  seed_key = f"RIDX_{r_start}"
-  if seed_key in visited:
-    continue
-  visited.add(seed_key)
-  with open(V_SEEDS, "a", encoding="utf-8") as f:
-    f.write(seed_key + "\n")
-
+while time.time() < t_end:
+  ra_c = rng.uniform(0.0, 360.0)
+  dec_c = rng.uniform(-80.0, 80.0)
+  adql = f"""
+    SELECT TOP 650 source_id, ra, dec, parallax, pmra, pmdec,
+           phot_g_mean_mag, bp_rp, ruwe, radial_velocity
+    FROM gaiadr3.gaia_source
+    WHERE CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra_c:.4f}, {dec_c:.4f}, 1.6)) = 1
+      AND parallax > 0.15 AND ruwe IS NOT NULL AND bp_rp IS NOT NULL
+      AND {MAG_SQL}
+    """
   try:
-    query = (
-        "SELECT TOP 2500 source_id, ra, dec, bp_rp, parallax, phot_g_mean_mag,"
-        " ruwe, pmra, pmdec, radial_velocity_error FROM gaiadr3.gaia_source"
-        f" WHERE random_index BETWEEN {r_start} AND {r_start + 250000} AND"
-        " parallax > 0.25 AND phot_g_mean_mag < 15.8"
-    )
-    job = Gaia.launch_job(query)
-    df = job.get_results().to_pandas()
-    df = df.dropna(
-        subset=[
-            "ra",
-            "dec",
-            "bp_rp",
-            "parallax",
-            "phot_g_mean_mag",
-            "ruwe",
-            "pmra",
-            "pmdec",
-        ]
-    )
-    if len(df) < 30:
+    job = Gaia.launch_job(adql)
+    tbl = job.get_results()
+    if len(tbl) < 35:
       continue
 
-    STATS["stars"] += len(df)
-    df["vt"] = 4.74 * np.hypot(df["pmra"], df["pmdec"]) / df["parallax"]
-    df["mg"] = df["phot_g_mean_mag"] + 5.0 * np.log10(df["parallax"] / 100.0)
-    preds = IsolationForest(
-        n_estimators=100, contamination=0.01, random_state=42
-    ).fit_predict(df[["mg", "bp_rp", "ruwe", "vt"]].values)
+    df = tbl.to_pandas()
+    df["sid"] = df["source_id"].astype(str)
+    df = df[~df["sid"].isin(visited)].copy()
+    if len(df) < 25:
+      continue
 
-    for i, row in enumerate(df.itertuples()):
+    STATS["rows"] += len(df)
+    pm_tot = np.hypot(df["pmra"].fillna(0), df["pmdec"].fillna(0))
+    df["vt"] = 4.74 * pm_tot / np.maximum(df["parallax"], 0.1)
+    df["mg"] = df["phot_g_mean_mag"] + 5.0 * np.log10(
+        np.maximum(df["parallax"], 0.1) / 100.0
+    )
+
+    feats = df[["ruwe", "vt", "mg", "bp_rp"]].fillna(0).values
+    iso = IsolationForest(contamination=0.06, random_state=42)
+    df["anom"] = iso.fit_predict(feats)
+
+    for _, r in df.iterrows():
       if time.time() >= t_end:
         break
+      sid = r["sid"]
+      visited.add(sid)
+      with open(V_GAIA, "a", encoding="utf-8") as f:
+        f.write(sid + "\n")
+
       kat = None
-      rv_err = (
-          0.0
-          if pd.isna(getattr(row, "radial_velocity_error", np.nan))
-          else float(row.radial_velocity_error)
-      )
-      if row.ruwe > 3.2 and rv_err > 20.0:
-        kat = "ISOLATED_BH"
-      elif row.mg > 8.2 and row.bp_rp < 0.2 and row.vt > 260.0:
-        kat = "NEUTRON_STAR"
-      elif row.mg < -5.0 and row.bp_rp > 2.3:
-        kat = "RED_SUPERGIANT"
-      elif row.vt > 340.0 and row.ruwe < 1.35:
+      if r["vt"] > 190.0:
         kat = "STELLAR_STREAM"
-      elif row.bp_rp < -0.3 and row.ruwe > 2.1:
-        kat = "AGN_CANDIDATE"
-      elif row.parallax > 1.5 and row.phot_g_mean_mag < 12.5 and row.vt < 15.0:
-        kat = "OPEN_CLUSTER"
-      elif preds[i] == -1:
+      elif r["ruwe"] > 2.6 and r["mg"] > 7.0:
+        kat = "ISOLATED_BH"
+      elif r["mg"] < -2.5:
+        kat = "HYPERGIANT"
+      elif r["anom"] == -1 and r["ruwe"] > 1.5:
         kat = "ANOMALY_CANDIDATE"
 
       if kat:
-        rad = 45.0 if kat in ("OPEN_CLUSTER", "STELLAR_STREAM") else 18.0
-        grp, det = check_simbad_vsx(float(row.ra), float(row.dec), rad)
+        ra, dec = float(r["ra"]), float(r["dec"])
+        grp, det = check_simbad_vsx(ra, dec, rad_arcsec=10.0)
         if grp in ("NO_SIMBAD", "SIMBAD_MATCH"):
           save_gaia({
               "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-              "source": "GITHUB_GAIA_AI",
+              "source": f"GITHUB_GAIA_{MODE.upper()}",
               "category": kat,
-              "obj_id": f"Gaia DR3 {row.source_id}",
-              "ra": round(float(row.ra), 6),
-              "dec": round(float(row.dec), 6),
-              "visible_sk": float(row.dec) > -15.0,
+              "obj_id": f"Gaia DR3 {sid}",
+              "ra": round(ra, 6),
+              "dec": round(dec, 6),
+              "visible_sk": dec > -15.0,
               "metrics": (
-                  f"G={row.phot_g_mean_mag:.1f}|Mg={row.mg:.1f}|RUWE={row.ruwe:.1f}|Vt={row.vt:.0f}"
+                  f"G={r['phot_g_mean_mag']:.1f}|Mg={r['mg']:.1f}|RUWE={r['ruwe']:.1f}|Vt={r['vt']:.0f}"
               ),
               "match_group": grp,
               "simbad_detail": det,
           })
+        time.sleep(0.22)
+
   except Exception as e:
-    print(f"[INFO GAIA] {type(e).__name__}: {e}", flush=True)
+    print(f"[INFO GAIA {MODE}] {type(e).__name__}: {e}", flush=True)
+    time.sleep(5)
 
   mins = int((time.time() - t0) // 60)
   print(
-      f"[GAIA {mins:>3}m] Hviezd: {STATS['stars']:,} | NO_SIMBAD:"
+      f"[GAIA-{MODE.upper()} {mins:>3}m] Hviezd: {STATS['rows']:,} | NO_SIMBAD:"
       f" {STATS['no_simbad']} | SIMBAD_MATCH: {STATS['simbad_match']}",
       flush=True,
   )
+  time.sleep(2)
 
-print("=== BLOK GAIA DOKONCENY - UKLADAM OBJEVY ===", flush=True)
+print(
+    f"=== BLOK GAIA [{MODE.upper()}] DOKONCENY - UKLADAM OBJEVY ===", flush=True
+)
