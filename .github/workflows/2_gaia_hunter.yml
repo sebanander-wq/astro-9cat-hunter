@@ -1,12 +1,12 @@
-name: 2 - Gaia DR3 & AI Anomalies Hunter (72h+ Auto-Cycle)
+name: 2 - ESA Gaia DR3 Dual Hunter (Bright + Faint 72h+ Cycle)
 
 on:
   workflow_dispatch:
   schedule:
-    - cron: '25 */6 * * *'
+    - cron: '20 */6 * * *'
 
 concurrency:
-  group: gaia-anom-hunter-group
+  group: gaia-hunter-${{ github.run_id }}
   cancel-in-progress: false
 
 permissions:
@@ -16,6 +16,10 @@ jobs:
   gaia-hunt:
     runs-on: ubuntu-latest
     timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [bright, faint]
 
     steps:
       - name: Checkout repository
@@ -28,21 +32,22 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install Gaia & ML libraries
+      - name: Install Gaia & AI libraries
         run: |
           python -m pip install --upgrade pip
           pip install numpy pandas requests astropy astroquery scikit-learn
 
-      - name: Run 5.5h Gaia DR3 AI hunt
-        run: python -u .github/workflows/2_gaia_hunter.py
+      - name: Run 5.5h Gaia DR3 hunt (${{ matrix.mode }})
+        run: python -u .github/workflows/2_gaia_hunter.py ${{ matrix.mode }}
 
       - name: Save Gaia discoveries
         if: always()
         run: |
           git config --local user.email "action@github.com"
-          git config --local user.name "Gaia-AI Bot"
+          git config --local user.name "Gaia-Bot-${{ matrix.mode }}"
           mkdir -p OBJEVY/NO_SIMBAD OBJEVY/SIMBAD_MATCH
           git add OBJEVY/
-          git diff --staged --quiet || git commit -m "Gaia DR3 discoveries $(date -u +'%Y-%m-%d %H:%M UTC')"
-          git pull --rebase origin main || true
-          git push
+          git diff --staged --quiet || git commit -m "Gaia DR3 (${{ matrix.mode }}) discoveries $(date -u +'%Y-%m-%d %H:%M UTC')"
+          for i in 1 2 3 4 5; do
+            git pull --rebase origin main && git push && break || sleep $((RANDOM % 10 + 3))
+          done
