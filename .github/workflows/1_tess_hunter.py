@@ -4,29 +4,29 @@ import random
 import time
 import warnings
 from astropy.coordinates import SkyCoord
+from astropy.timeseries import BoxLeastSquares, LombScargle
 import astropy.units as u
+from astroquery.mast import Observations
 from astroquery.vizier import Vizier
 import lightkurve as lk
 import numpy as np
 import pandas as pd
 import requests
-from transitleastsquares import transitleastsquares
-from wotan import flatten
 
 warnings.filterwarnings("ignore")
 
 OUT = Path("OBJEVY")
 (OUT / "NO_SIMBAD").mkdir(parents=True, exist_ok=True)
 (OUT / "SIMBAD_MATCH").mkdir(parents=True, exist_ok=True)
-V_TICS = OUT / "visited_tics_tls.txt"
+V_TESS = OUT / "visited_tess_tics.txt"
 
 visited = (
-    set(V_TICS.read_text(encoding="utf-8").splitlines())
-    if V_TICS.exists()
+    set(V_TESS.read_text(encoding="utf-8").splitlines())
+    if V_TESS.exists()
     else set()
 )
 S = requests.Session()
-S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-TLS/3.2"})
+S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-TESS-Sci/8.0"})
 
 SIMBAD_TAP_URL = "https://unistra.fr"
 KNOWN = (
@@ -40,13 +40,18 @@ KNOWN = (
     "ROTV",
     "ECL",
     "SN",
+    "AGN",
+    "QSO",
     "PSR",
+    "NS*",
+    "BH",
+    "CV*",
 )
-STATS = {"curves": 0, "no_simbad": 0, "simbad_match": 0}
+STATS = {"checked": 0, "no_simbad": 0, "simbad_match": 0}
 
 
-def check_simbad_vsx(ra, dec):
-  deg_r = 18.0 / 3600.0
+def check_simbad_vsx(ra, dec, rad_arcsec=15.0):
+  deg_r = rad_arcsec / 3600.0
   q = (
       "SELECT TOP 3 main_id, otype FROM basic WHERE"
       f" CONTAINS(POINT('ICRS',ra,dec),CIRCLE('ICRS',{ra:.6f},{dec:.6f},{deg_r:.6f}))=1"
@@ -80,8 +85,8 @@ def check_simbad_vsx(ra, dec):
     vz.TIMEOUT = 6
     vres = vz.query_region(
         SkyCoord(ra=ra * u.deg, dec=dec * u.deg),
-        radius=18.0 * u.arcsec,
-        catalog=["B/vsx/vsx", "VII/294"],
+        radius=rad_arcsec * u.arcsec,
+        catalog=["B/vsx/vsx", "VII/294", "IV/39"],
     )
     if vres is not None and len(vres) > 0:
       return "KNOWN", "VSX_OR_TOI"
@@ -93,7 +98,7 @@ def check_simbad_vsx(ra, dec):
   )
 
 
-def save_hit(row):
+def save_tess(row):
   df = pd.DataFrame([row])
   grp, kat = row["match_group"], row["category"]
   all_file = OUT / f"TESS_{grp}_ALL.csv"
@@ -104,124 +109,124 @@ def save_hit(row):
   if grp == "NO_SIMBAD":
     STATS["no_simbad"] += 1
     print(
-        f"  [NO_SIMBAD    | {kat:<18}] {row['obj_id']:<18} |"
+        f"  [TESS NO_SIMBAD    | {kat:<18}] {row['obj_id']:<16} |"
         f" RA={row['ra']} DEC={row['dec']} | {row['metrics']}",
         flush=True,
     )
   else:
     STATS["simbad_match"] += 1
     print(
-        f"  [SIMBAD_MATCH | {kat:<18}] {row['obj_id']:<18} |"
+        f"  [TESS SIMBAD_MATCH | {kat:<18}] {row['obj_id']:<16} |"
         f" RA={row['ra']} DEC={row['dec']} | {row['metrics']}",
         flush=True,
     )
 
 
-print(
-    "=== OSTRY LOVEC TESS (72H+ CYKLUS: 5.5H BLOK) SPUSTENY ===",
-    flush=True,
-)
+print("=== VEDECKY LOVEC TESS (5.5H BLOK) SPUSTENY ===", flush=True)
 t0 = time.time()
 t_end = t0 + 5.5 * 3600.0
+rng = random.Random(int(time.time()))
 
-for step in range(8000):
-  if time.time() >= t_end:
-    break
-  rng = random.Random(step * 4099 + int(time.time()))
-  ra0, dec0 = rng.uniform(0, 360), rng.uniform(-78, 78)
+while time.time() < t_end:
+  sector = rng.randint(1, 86)
   try:
-    sr = lk.search_lightcurve(
-        f"{ra0:.3f} {dec0:.3f}", radius=1200, mission="TESS", author="SPOC"
+    obs = Observations.query_criteria(
+        obs_collection="TESS",
+        dataproduct_type="timeseries",
+        sequence_number=sector,
     )
-    if len(sr) == 0:
+    if len(obs) == 0:
       continue
-    for item in sr[:15]:
+
+    idxs = rng.sample(range(len(obs)), min(45, len(obs)))
+    for i in idxs:
       if time.time() >= t_end:
         break
-      tname = str(item.target_name).strip()
-      if tname in visited:
+      tic = str(obs[i]["target_name"]).strip()
+      if not tic.isdigit() or tic in visited:
         continue
-      visited.add(tname)
-      with open(V_TICS, "a", encoding="utf-8") as f:
-        f.write(tname + "\n")
+      visited.add(tic)
+      with open(V_TESS, "a", encoding="utf-8") as f:
+        f.write(tic + "\n")
 
       try:
-        lc = item.download().remove_nans().normalize()
-        if len(lc) < 500:
+        sr = lk.search_lightcurve(
+            f"TIC {tic}", mission="TESS", author="SPOC", sector=sector
+        )
+        if len(sr) == 0:
           continue
-        STATS["curves"] += 1
-        t = np.asarray(lc.time.value, dtype=float)
-        y = np.asarray(lc.flux.value, dtype=float)
-        med, std = np.nanmedian(y), np.nanstd(y)
-        if std < 0.0005 or std > 0.45:
+        lc = sr[0].download().remove_nans().remove_outliers(sigma=5.0).normalize()
+        if len(lc.flux) < 400:
           continue
 
-        ls = lc.to_periodogram(
-            method="lombscargle", minimum_period=0.005, maximum_period=10.0
-        )
-        lper, lpow = float(ls.period_at_max_power.value), float(np.max(ls.power))
-        lfap = float(ls.false_alarm_probability(lpow))
+        STATS["checked"] += 1
+        t_arr = np.asarray(lc.time.value, dtype=float)
+        y_arr = np.asarray(lc.flux.value, dtype=float)
+        baseline = float(np.max(t_arr) - np.min(t_arr))
+        if baseline < 10.0:
+          continue
 
-        flat_flux, _ = flatten(
-            t, y, window_length=0.5, method="biweight", return_trend=True
-        )
-        mask = np.isfinite(t) & np.isfinite(flat_flux)
-        model = transitleastsquares(t[mask], flat_flux[mask])
-        res = model.power(
-            period_min=0.6,
-            period_max=12.0,
-            oversampling_factor=2,
-            show_progress_bar=False,
-        )
+        ra = float(obs[i]["s_ra"])
+        dec = float(obs[i]["s_dec"])
 
-        sde = float(res.SDE)
-        per = float(res.period)
-        depth = float(1.0 - res.depth)
-        odd_even = float(res.odd_even_mismatch)
+        freq = np.linspace(0.11, 15.0, 3000)
+        power = LombScargle(t_arr, y_arr).power(freq)
+        max_p = float(np.max(power))
+        best_per = float(1.0 / freq[np.argmax(power)])
+        amp_pct = float((np.percentile(y_arr, 98) - np.percentile(y_arr, 2)) * 100.0)
+        is_artifact_per = (6.6 <= best_per <= 7.1) or (13.3 <= best_per <= 14.1)
 
-        kat, met = None, ""
-        if sde > 7.5 and 0.0003 <= depth <= 0.035 and odd_even < 3.0:
-          kat, met = (
-              "CTOI_CANDIDATE",
-              f"TLS_P={per:.4f}d|SDE={sde:.1f}|Depth={depth*100:.2f}%",
+        bls = BoxLeastSquares(t_arr, y_arr)
+        periods = np.linspace(0.4, min(8.5, baseline / 3.0), 500)
+        res_bls = bls.power(periods, 0.08)
+        bls_p = np.asarray(res_bls.power, dtype=float)
+        sde = float((np.max(bls_p) - np.mean(bls_p)) / (np.std(bls_p) + 1e-9))
+        bls_per = float(res_bls.period[np.argmax(bls_p)])
+        depth_ppm = float(res_bls.depth[np.argmax(bls_p)] * 1e6)
+        n_transits = int(baseline / bls_per)
+
+        kat, metrics = None, ""
+        if sde >= 8.0 and n_transits >= 3 and 400 <= depth_ppm <= 150000:
+          kat = "TRANSIT_OR_EB"
+          metrics = (
+              f"SDE={sde:.1f}|P={bls_per:.4f}d|Ntr={n_transits}|Depth={depth_ppm:.0f}ppm|Sec={sector}"
           )
-        elif sde > 9.0 and depth > 0.035:
-          kat, met = (
-              "EB_CANDIDATE",
-              f"TLS_P={per:.4f}d|SDE={sde:.1f}|Depth={depth*100:.1f}%",
+        elif max_p >= 0.42 and amp_pct >= 0.30 and not is_artifact_per:
+          kat = "PERIODIC_VAR"
+          metrics = (
+              f"LSpow={max_p:.2f}|P={best_per:.4f}d|Amp={amp_pct:.2f}%|Sec={sector}"
           )
-        elif 0.005 <= lper <= 0.08 and lfap < 1e-12 and lpow > 0.15:
-          kat, met = "NEUTRON_STAR", f"P={lper*24:.2f}h|Pow={lpow:.2f}"
-        elif lfap < 1e-15 and lpow > 0.25:
-          kat, met = "VARIABLE_CANDIDATE", f"P={lper:.4f}d|Pow={lpow:.2f}"
-        elif np.max(y) - med > 6.5 * std and np.sum(y > med + 4.5 * std) >= 4:
-          kat, met = "SUPERNOVA", f"Flare={(np.max(y)-med)/std:.1f}sigma"
 
         if kat:
-          grp, det = check_simbad_vsx(float(lc.ra), float(lc.dec))
+          grp, det = check_simbad_vsx(ra, dec, rad_arcsec=15.0)
           if grp in ("NO_SIMBAD", "SIMBAD_MATCH"):
-            save_hit({
+            save_tess({
                 "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                "source": "GITHUB_TESS_TLS",
+                "source": "GITHUB_TESS_SPOC",
                 "category": kat,
-                "obj_id": f"TIC {tname}",
-                "ra": round(float(lc.ra), 6),
-                "dec": round(float(lc.dec), 6),
-                "visible_sk": float(lc.dec) > -15.0,
-                "metrics": met,
+                "obj_id": f"TIC {tic}",
+                "ra": round(ra, 6),
+                "dec": round(dec, 6),
+                "visible_sk": dec > -15.0,
+                "metrics": metrics,
                 "match_group": grp,
                 "simbad_detail": det,
             })
-      except Exception:
-        continue
-  except Exception as e:
-    print(f"[INFO LK] {type(e).__name__}: {e}", flush=True)
 
-  mins = int((time.time() - t0) // 60)
-  print(
-      f"[TESS {mins:>3}m] Preverenych kriviek: {STATS['curves']:,} | NO_SIMBAD:"
-      f" {STATS['no_simbad']} | SIMBAD_MATCH: {STATS['simbad_match']}",
-      flush=True,
-  )
+      except Exception:
+        pass
+
+      if STATS["checked"] % 10 == 0 and STATS["checked"] > 0:
+        mins = int((time.time() - t0) // 60)
+        print(
+            f"[TESS {mins:>3}m] Preverenych kriviek: {STATS['checked']} |"
+            f" NO_SIMBAD: {STATS['no_simbad']} | SIMBAD_MATCH:"
+            f" {STATS['simbad_match']}",
+            flush=True,
+        )
+
+  except Exception:
+    time.sleep(3)
 
 print("=== BLOK TESS DOKONCENY - UKLADAM OBJEVY ===", flush=True)
+
