@@ -26,8 +26,9 @@ visited = (
     else set()
 )
 S = requests.Session()
-S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-GaiaAI/4.0"})
+S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-GaiaAI/4.2"})
 
+SIMBAD_TAP_URL = "https://unistra.fr"
 KNOWN = (
     "TOI-",
     "KOI-",
@@ -60,16 +61,16 @@ def check_simbad_vsx(ra, dec, rad_arcsec=18.0):
   sim_hit, sim_txt = False, ""
   try:
     r = S.post(
-        "https://unistra.fr",
+        SIMBAD_TAP_URL,
         data={
             "request": "doQuery",
             "lang": "adql",
             "format": "csv",
             "query": q,
         },
-        timeout=8,
+        timeout=10,
     )
-    if r.status_code == 200:
+    if r.status_code == 200 and "main_id" in r.text:
       lines = [l.strip() for l in r.text.strip().splitlines() if l.strip()]
       if len(lines) > 1:
         sim_hit = True
@@ -83,7 +84,7 @@ def check_simbad_vsx(ra, dec, rad_arcsec=18.0):
 
   try:
     vz = Vizier(row_limit=3)
-    vz.TIMEOUT = 5
+    vz.TIMEOUT = 6
     vres = vz.query_region(
         SkyCoord(ra=ra * u.deg, dec=dec * u.deg),
         radius=rad_arcsec * u.arcsec,
@@ -93,6 +94,7 @@ def check_simbad_vsx(ra, dec, rad_arcsec=18.0):
       return "KNOWN", "VSX_OR_TOI"
   except Exception:
     pass
+
   return ("NO_SIMBAD" if not sim_hit else "SIMBAD_MATCH"), (
       "100%_NEW" if not sim_hit else sim_txt
   )
@@ -101,34 +103,35 @@ def check_simbad_vsx(ra, dec, rad_arcsec=18.0):
 def save_gaia(row):
   df = pd.DataFrame([row])
   grp, kat = row["match_group"], row["category"]
-  df.to_csv(
-      OUT / f"GAIA_{grp}_ALL.csv",
-      mode="a",
-      header=not (OUT / f"GAIA_{grp}_ALL.csv").exists(),
-      index=False,
-  )
-  df.to_csv(
-      OUT / grp / f"GAIA_{grp}_{kat}.csv",
-      mode="a",
-      header=not (OUT / grp / f"GAIA_{grp}_{kat}.csv").exists(),
-      index=False,
-  )
+  all_file = OUT / f"GAIA_{grp}_ALL.csv"
+  cat_file = OUT / grp / f"GAIA_{grp}_{kat}.csv"
+  df.to_csv(all_file, mode="a", header=not all_file.exists(), index=False)
+  df.to_csv(cat_file, mode="a", header=not cat_file.exists(), index=False)
+
   if grp == "NO_SIMBAD":
     STATS["no_simbad"] += 1
     print(
-        f"  [GAIA NO_SIMBAD | {kat:<18}] {row['obj_id']:<24} |"
+        f"  [GAIA NO_SIMBAD    | {kat:<18}] {row['obj_id']:<24} |"
         f" RA={row['ra']} DEC={row['dec']} | {row['metrics']}",
         flush=True,
     )
   else:
     STATS["simbad_match"] += 1
+    print(
+        f"  [GAIA SIMBAD_MATCH | {kat:<18}] {row['obj_id']:<24} |"
+        f" RA={row['ra']} DEC={row['dec']} | {row['metrics']}",
+        flush=True,
+    )
 
 
-print("=== OSTRY LOVEC GAIA DR3 + AI ANOMALIE SPUSTENY ===", flush=True)
+print(
+    "=== OSTRY LOVEC GAIA DR3 + AI (72H+ CYKLUS: 5.5H BLOK) SPUSTENY ===",
+    flush=True,
+)
 t0 = time.time()
-t_end = t0 + 5.2 * 3600.0
+t_end = t0 + 5.5 * 3600.0
 
-for step in range(5000):
+for step in range(8000):
   if time.time() >= t_end:
     break
   rng = random.Random(step * 104729 + int(time.time()))
@@ -172,6 +175,8 @@ for step in range(5000):
     ).fit_predict(df[["mg", "bp_rp", "ruwe", "vt"]].values)
 
     for i, row in enumerate(df.itertuples()):
+      if time.time() >= t_end:
+        break
       kat = None
       rv_err = (
           0.0
@@ -220,3 +225,5 @@ for step in range(5000):
       f" {STATS['no_simbad']} | SIMBAD_MATCH: {STATS['simbad_match']}",
       flush=True,
   )
+
+print("=== BLOK GAIA DOKONCENY - UKLADAM OBJEVY ===", flush=True)
