@@ -20,10 +20,11 @@ visited = (
     else set()
 )
 S = requests.Session()
-S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-ZTF-V2/2.0"})
+S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-MultiBroker-V2/2.0"})
 
-ALERCE_URL = "https://alerce.online"
-FINK_URL = "https://fink-portal.org"
+ALERCE_URL = "https://api.alerce.online/ztf/v1/objects/"
+FINK_ZTF_URL = "https://api.ztf.fink-portal.org/ "
+FINK_LSST_URL = "https://api.lsst.fink-portal.org/"
 
 ZTF_CLASSES = [
     ("SNIa", "SUPERNOVA_IA"),
@@ -41,7 +42,7 @@ ZTF_CLASSES = [
 STATS = {"alerts": 0, "saved": 0}
 
 print(
-    "=== VERZIA 2.0: RYCHLY ZBER ZTF / ALERCE + FINK (RAW) SPUSTENY ===",
+    "=== VERZIA 2.0: RYCHLY ZBER ZTF (ALeRCE + Fink) + RUBIN/LSST SPUSTENY ===",
     flush=True,
 )
 t0 = time.time()
@@ -49,61 +50,78 @@ t_end = t0 + 5.5 * 3600.0
 rng = random.Random(int(time.time()))
 
 while time.time() < t_end:
-  ztf_cls, kat = rng.choice(ZTF_CLASSES)
-  page = rng.randint(1, 40)
+  mode = rng.choice(["ALERCE", "ALERCE", "FINK_ZTF", "FINK_LSST"])
   batch = []
 
-  try:
-    resp = S.get(
-        ALERCE_URL,
-        params={
-            "classifier": "lc_classifier",
-            "class_name": ztf_cls,
-            "probability": 0.72,
-            "ndet": 5,
-            "page_size": 100,
-            "page": page,
-            "order_by": "lastmjd",
-            "order_mode": "DESC",
-        },
-        timeout=15,
-    )
-    if resp.status_code == 200:
-      for it in resp.json().get("items", []):
-        batch.append((
-            str(it.get("oid", "")).strip(),
-            float(it.get("meanra", np.nan)),
-            float(it.get("meandec", np.nan)),
-            kat,
-            f"ALeRCE|Class={ztf_cls}|Prob={float(it.get('probability', 0)):.2f}|Ndet={int(it.get('ndet', 0))}",
-        ))
-    else:
-      print(
-          f"[INFO ALeRCE HTTP {resp.status_code}] Prepinam na Fink...",
-          flush=True,
-      )
-  except Exception as e:
-    print(f"[INFO ALeRCE {type(e).__name__}] Prepinam na Fink...", flush=True)
-
-  if not batch:
+  if mode == "ALERCE":
+    ztf_cls, kat = rng.choice(ZTF_CLASSES)
+    page = rng.randint(1, 40)
     try:
-      r2 = S.post(
-          FINK_URL,
-          json={"class": "Unknown", "n": 100},
+      resp = S.get(
+          ALERCE_URL,
+          params={
+              "classifier": "lc_classifier",
+              "class_name": ztf_cls,
+              "probability": 0.72,
+              "ndet": 5,
+              "page_size": 100,
+              "page": page,
+              "order_by": "lastmjd",
+              "order_mode": "DESC",
+          },
           timeout=15,
       )
+      if resp.status_code == 200:
+        for it in resp.json().get("items", []):
+          batch.append((
+              str(it.get("oid", "")).strip(),
+              float(it.get("meanra", np.nan)),
+              float(it.get("meandec", np.nan)),
+              kat,
+              f"ALeRCE|Class={ztf_cls}|Prob={float(it.get('probability', 0)):.2f}|Ndet={int(it.get('ndet', 0))}",
+          ))
+    except Exception:
+      pass
+
+  elif mode == "FINK_ZTF":
+    f_cls = rng.choice([
+        "Unknown",
+        "SN candidate",
+        "Early SN Ia candidate",
+        "Kilonova candidate",
+        "Microlensing candidate",
+    ])
+    try:
+      r2 = S.post(FINK_ZTF_URL, json={"class": f_cls, "n": 100}, timeout=15)
       if r2.status_code == 200:
         for it in r2.json():
           batch.append((
               str(it.get("i:objectId", "")).strip(),
               float(it.get("i:ra", np.nan)),
               float(it.get("i:dec", np.nan)),
-              "FINK_UNKNOWN",
-              f"Fink|Mag={float(it.get('i:magpsf', 0)):.2f}",
+              f"FINK_ZTF_{f_cls.upper().replace(' ', '_')}",
+              f"FinkZTF|Class={f_cls}|Mag={float(it.get('i:magpsf', 0)):.2f}",
           ))
-    except Exception as e2:
-      print(f"[INFO Fink {type(e2).__name__}] Cakam 5s...", flush=True)
-      time.sleep(5)
+    except Exception:
+      pass
+
+  elif mode == "FINK_LSST":
+    try:
+      r3 = S.post(FINK_LSST_URL, json={"class": "Unknown", "n": 100}, timeout=15)
+      if r3.status_code == 200:
+        for it in r3.json():
+          oid = str(it.get("r:diaObjectId", it.get("i:objectId", ""))).strip()
+          ra = float(it.get("r:ra", it.get("i:ra", np.nan)))
+          dec = float(it.get("r:dec", it.get("i:dec", np.nan)))
+          batch.append((
+              f"LSST_{oid}",
+              ra,
+              dec,
+              "RUBIN_LSST_UNKNOWN",
+              "FinkLSST|Rubin_Live_Alert",
+          ))
+    except Exception:
+      pass
 
   new_rows = []
   for oid, ra, dec, obj_kat, met in batch:
@@ -116,7 +134,7 @@ while time.time() < t_end:
     STATS["alerts"] += 1
     new_rows.append({
         "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "source": "GITHUB_ZTF_V2",
+        "source": f"GITHUB_{mode}",
         "category": obj_kat,
         "obj_id": oid,
         "ra": round(ra, 6),
@@ -130,17 +148,17 @@ while time.time() < t_end:
     df_new.to_csv(RAW_FILE, mode="a", header=not RAW_FILE.exists(), index=False)
     STATS["saved"] += len(new_rows)
     print(
-        f"  [+] Ulozenych +{len(new_rows)} ZTF/Fink kandidatov (napr."
-        f" {new_rows[0]['obj_id']} | {new_rows[0]['category']})",
+        f"  [+] Ulozenych +{len(new_rows)} kandidatov ({mode} | napr."
+        f" {new_rows[0]['obj_id']})",
         flush=True,
     )
 
   mins = int((time.time() - t0) // 60)
   print(
-      f"[ZTF V2 {mins:>3}m] Stiahnutych: {STATS['alerts']:,} | Ulozenych v"
+      f"[ZTF/LSST V2 {mins:>3}m] Stiahnutych: {STATS['alerts']:,} | Ulozenych v"
       f" RAW_ZTF_FINK.csv: {STATS['saved']:,}",
       flush=True,
   )
   time.sleep(2)
 
-print("=== BLOK ZTF V2 DOKONCENY ===", flush=True)
+print("=== BLOK ZTF/LSST V2 DOKONCENY ===", flush=True)
