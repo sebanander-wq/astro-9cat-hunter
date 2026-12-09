@@ -2,6 +2,8 @@ name: 4 - Recheck Old SIMBAD_MATCH -> Clean NO_SIMBAD Categories
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '55 */6 * * *'
 
 concurrency:
   group: recheck-simbad-group
@@ -29,7 +31,7 @@ jobs:
       - name: Install Astro libraries
         run: |
           python -m pip install --upgrade pip
-          pip install pandas astropy astroquery
+          pip install pandas requests astropy astroquery
 
       - name: Recheck and sort NO_SIMBAD into all categories
         run: python -u .github/workflows/4_recheck_simbad_match.py
