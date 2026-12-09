@@ -23,16 +23,14 @@ visited = (
     else set()
 )
 S = requests.Session()
-S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-MultiBroker/9.1"})
+S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-ZTF-Sci/8.0"})
 
-ALERCE_OBJ_URL = "https://alerce.online"
-FINK_LATESTS_URL = "https://fink-portal.org"
-FINK_SSOCAND_URL = "https://fink-portal.org"
-FINK_ANOMALY_URL = "https://fink-portal.org"
-MPC_NEOCP_URL = "https://minorplanetcenter.net"
-SIMBAD_TAP_URL = "https://unistra.fr"
+ALERCE_URL = "https://alerce.online"
+FINK_URL = "https://fink-portal.org"
+SIMBAD_TAP_URL = "https://harvard.edu"
+VIZIER_SERVER = "vizier.cfa.harvard.edu"
 
-ALERCE_CLASSES = [
+ZTF_CLASSES = [
     ("SNIa", "SUPERNOVA_IA"),
     ("SNIbc", "SUPERNOVA_IBC"),
     ("SNII", "SUPERNOVA_II"),
@@ -41,15 +39,8 @@ ALERCE_CLASSES = [
     ("QSO", "QUASAR_LIVE"),
     ("Blazar", "BLAZAR_LIVE"),
     ("CV/Nova", "CV_NOVA"),
+    ("E", "ECLIPSING_ZTF"),
     ("Periodic-Other", "PERIODIC_ANOMALY"),
-]
-
-FINK_CLASSES = [
-    ("Early SN Ia candidate", "SUPERNOVA_IA"),
-    ("SN candidate", "SUPERNOVA_CAND"),
-    ("Solar System candidate", "COMET_OR_ASTEROID"),
-    ("Cataclysmic Variable", "CV_NOVA"),
-    ("AGN", "AGN_TRANSIENT"),
 ]
 
 KNOWN = (
@@ -72,7 +63,8 @@ KNOWN = (
 )
 STATS = {"alerts": 0, "no_simbad": 0, "simbad_match": 0}
 
-def check_simbad_vsx(ra, dec, rad_arcsec=12.0):
+
+def check_catalogs(ra, dec, rad_arcsec=12.0):
   deg_r = rad_arcsec / 3600.0
   q = (
       "SELECT TOP 3 main_id, otype FROM basic WHERE"
@@ -88,7 +80,7 @@ def check_simbad_vsx(ra, dec, rad_arcsec=12.0):
             "format": "csv",
             "query": q,
         },
-        timeout=10,
+        timeout=12,
     )
     if r.status_code == 200 and "main_id" in r.text:
       lines = [l.strip() for l in r.text.strip().splitlines() if l.strip()]
@@ -97,14 +89,12 @@ def check_simbad_vsx(ra, dec, rad_arcsec=12.0):
         sim_txt = lines[1].replace('"', "")
         if any(k in sim_txt.upper() for k in KNOWN):
           return "KNOWN", sim_txt
-    else:
-      return "SIMBAD_MATCH", f"SIMBAD_HTTP_{r.status_code}"
   except Exception:
-    return "SIMBAD_MATCH", "SIMBAD_RETRY"
+    pass
 
   try:
-    vz = Vizier(row_limit=3)
-    vz.TIMEOUT = 6
+    vz = Vizier(row_limit=3, vizier_server=VIZIER_SERVER)
+    vz.TIMEOUT = 8
     vres = vz.query_region(
         SkyCoord(ra=ra * u.deg, dec=dec * u.deg),
         radius=rad_arcsec * u.arcsec,
@@ -118,6 +108,7 @@ def check_simbad_vsx(ra, dec, rad_arcsec=12.0):
   return ("NO_SIMBAD" if not sim_hit else "SIMBAD_MATCH"), (
       "100%_NEW" if not sim_hit else sim_txt
   )
+
 
 def save_hit(row):
   df = pd.DataFrame([row])
@@ -142,8 +133,9 @@ def save_hit(row):
         flush=True,
     )
 
+
 print(
-    "=== MULTI-BROKER v9.1 (ALERCE + FINK SSO/ANOMALY + IAU MPC) SPUSTENY ===",
+    "=== LOVEC ZTF / ALERCE + FINK ZALOHA (HARVARD MIRROR) SPUSTENY ===",
     flush=True,
 )
 t0 = time.time()
@@ -151,115 +143,54 @@ t_end = t0 + 5.5 * 3600.0
 rng = random.Random(int(time.time()))
 
 while time.time() < t_end:
-  mode = rng.choice(["ALERCE", "FINK_LATEST", "FINK_SSO", "FINK_ANOMALY", "MPC_NEOCP"])
+  ztf_cls, kat = rng.choice(ZTF_CLASSES)
+  page = rng.randint(1, 30)
   batch = []
-  src_tag = "GITHUB_ZTF_ALERCE"
 
   try:
-    if mode == "ALERCE":
-      ztf_cls, kat = rng.choice(ALERCE_CLASSES)
-      page = rng.randint(1, 25)
-      resp = S.get(
-          ALERCE_OBJ_URL,
-          params={
-              "classifier": "lc_classifier",
-              "class": ztf_cls,
-              "probability": 0.75,
-              "ndet": 5,
-              "page_size": 40,
-              "page": page,
-              "order_by": "lastmjd",
-              "order_mode": "DESC",
-          },
+    resp = S.get(
+        ALERCE_URL,
+        params={
+            "classifier": "lc_classifier",
+            "class": ztf_cls,
+            "probability": 0.75,
+            "ndet": 5,
+            "page_size": 50,
+            "page": page,
+            "order_by": "lastmjd",
+            "order_mode": "DESC",
+        },
+        timeout=15,
+    )
+    if resp.status_code == 200:
+      for it in resp.json().get("items", []):
+        batch.append((
+            str(it.get("oid", "")).strip(),
+            float(it.get("meanra", np.nan)),
+            float(it.get("meandec", np.nan)),
+            kat,
+            f"ALeRCE|Class={ztf_cls}|Prob={float(it.get('probability', 0)):.2f}|Ndet={int(it.get('ndet', 0))}",
+        ))
+  except Exception:
+    try:
+      r2 = S.post(
+          FINK_URL,
+          json={"class": "Unknown", "n": 50},
           timeout=15,
       )
-      if resp.status_code == 200:
-        for it in resp.json().get("items", []):
-          batch.append((
-              str(it.get("oid", "")).strip(),
-              float(it.get("meanra", np.nan)),
-              float(it.get("meandec", np.nan)),
-              kat,
-              f"ALeRCE={ztf_cls}|Prob={float(it.get('probability',0)):.2f}|Ndet={int(it.get('ndet',0))}",
-          ))
-
-    elif mode == "FINK_SSO":
-      src_tag = "GITHUB_FINK_SSO"
-      r = S.post(FINK_SSOCAND_URL, json={"kind": "orbParams", "n": 40}, timeout=15)
-      if r.status_code == 200:
-        for it in r.json():
-          oid = str(it.get("i:objectId", it.get("d:ssoCandId", ""))).strip()
-          batch.append((
-              oid,
-              float(it.get("i:ra", np.nan)),
-              float(it.get("i:dec", np.nan)),
-              "COMET_OR_ASTEROID",
-              f"Fink_SSO_Cand|a={it.get('a','?')}|e={it.get('e','?')}",
-          ))
-
-    elif mode == "FINK_ANOMALY":
-      src_tag = "GITHUB_FINK_ANOMALY"
-      r = S.post(FINK_ANOMALY_URL, json={"n": 40}, timeout=15)
-      if r.status_code == 200:
-        for it in r.json():
+      if r2.status_code == 200:
+        for it in r2.json():
           batch.append((
               str(it.get("i:objectId", "")).strip(),
               float(it.get("i:ra", np.nan)),
               float(it.get("i:dec", np.nan)),
-              "FINK_AI_ANOMALY",
-              f"Fink_AnomalyScore={it.get('d:anomaly_score','?')}",
+              "FINK_UNKNOWN",
+              f"Fink|Mag={float(it.get('i:magpsf', 0)):.2f}",
           ))
+    except Exception:
+      time.sleep(5)
 
-    elif mode == "MPC_NEOCP":
-      src_tag = "GITHUB_IAU_MPC"
-      r = S.get(MPC_NEOCP_URL, timeout=15)
-      if r.status_code == 200:
-        for line in r.text.splitlines():
-          parts = line.split()
-          if len(parts) >= 8:
-            try:
-              desig = parts[0]
-              ra_deg = float(parts[5]) * 15.0
-              dec_deg = float(parts[6])
-              vmag = parts[7]
-              batch.append((
-                  f"MPC_{desig}",
-                  ra_deg,
-                  dec_deg,
-                  "NEO_COMET_UNCONFIRMED",
-                  f"IAU_MPC_NEOCP|Vmag={vmag}",
-              ))
-            except Exception:
-              pass
-
-    else:
-      src_tag = "GITHUB_FINK_ZTF"
-      fink_cls, kat = rng.choice(FINK_CLASSES)
-      r = S.post(
-          FINK_LATESTS_URL,
-          json={
-              "class": fink_cls,
-              "n": 40,
-              "columns": "i:objectId,i:ra,i:dec",
-          },
-          timeout=15,
-      )
-      if r.status_code == 200:
-        for it in r.json():
-          batch.append((
-              str(it.get("i:objectId", "")).strip(),
-              float(it.get("i:ra", np.nan)),
-              float(it.get("i:dec", np.nan)),
-              kat,
-              f"FinkClass={fink_cls}",
-          ))
-
-  except Exception as e:
-    print(f"[INFO {mode}] {type(e).__name__}: {e}", flush=True)
-    time.sleep(4)
-    continue
-
-  for oid, ra, dec, kat, met in batch:
+  for oid, ra, dec, obj_kat, met in batch:
     if time.time() >= t_end:
       break
     if not oid or oid in visited or not np.isfinite(ra) or not np.isfinite(dec):
@@ -269,16 +200,12 @@ while time.time() < t_end:
       f.write(oid + "\n")
 
     STATS["alerts"] += 1
-    if kat in ("COMET_OR_ASTEROID", "NEO_COMET_UNCONFIRMED"):
-      grp, det = "NO_SIMBAD", "MOVING_SOLAR_SYSTEM_OBJ"
-    else:
-      grp, det = check_simbad_vsx(ra, dec, rad_arcsec=12.0)
-
+    grp, det = check_catalogs(ra, dec, rad_arcsec=12.0)
     if grp in ("NO_SIMBAD", "SIMBAD_MATCH"):
       save_hit({
           "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-          "source": src_tag,
-          "category": kat,
+          "source": "GITHUB_ZTF_LIVE",
+          "category": obj_kat,
           "obj_id": oid,
           "ra": round(ra, 6),
           "dec": round(dec, 6),
@@ -297,4 +224,4 @@ while time.time() < t_end:
   )
   time.sleep(2)
 
-print("=== BLOK ZTF DOKONCENY - UKLADAM OBJEVY ===", flush=True)
+print("=== BLOK ZTF DOKONCENY ===", flush=True)
