@@ -7,11 +7,11 @@ from astropy.coordinates import SkyCoord
 from astropy.timeseries import BoxLeastSquares, LombScargle
 import astropy.units as u
 from astroquery.mast import Observations
+from astroquery.simbad import Simbad
 from astroquery.vizier import Vizier
 import lightkurve as lk
 import numpy as np
 import pandas as pd
-import requests
 
 warnings.filterwarnings("ignore")
 
@@ -25,10 +25,11 @@ visited = (
     if V_TESS.exists()
     else set()
 )
-S = requests.Session()
-S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-TESS-Verified/11.0"})
 
-SIMBAD_TAP_URL = "https://unistra.fr"
+SIM = Simbad()
+SIM.TIMEOUT = 15
+SIM.ROW_LIMIT = 3
+
 KNOWN = (
     "TOI-",
     "KOI-",
@@ -51,48 +52,33 @@ STATS = {"checked": 0, "no_simbad": 0, "simbad_match": 0}
 
 
 def check_simbad_vsx(ra, dec, rad_arcsec=15.0):
-  deg_r = rad_arcsec / 3600.0
-  q = (
-      "SELECT TOP 3 main_id, otype FROM basic WHERE"
-      f" CONTAINS(POINT('ICRS',ra,dec),CIRCLE('ICRS',{ra:.6f},{dec:.6f},{deg_r:.6f}))=1"
-  )
+  coord = SkyCoord(ra=ra * u.deg, dec=dec * u.deg, frame="icrs")
   sim_hit, sim_txt, verified = False, "", False
 
   for attempt in range(3):
     try:
-      r = S.post(
-          SIMBAD_TAP_URL,
-          data={
-              "request": "doQuery",
-              "lang": "adql",
-              "format": "csv",
-              "query": q,
-          },
-          timeout=12,
+      res = SIM.query_region(coord, radius=rad_arcsec * u.arcsec)
+      verified = True
+      if res is not None and len(res) > 0:
+        sim_hit = True
+        sim_txt = str(res[0][0]).strip()
+        if any(k in sim_txt.upper() for k in KNOWN):
+          return "KNOWN", sim_txt
+      break
+    except Exception as e:
+      print(
+          f"[SIMBAD RETRY {attempt+1}/3] {type(e).__name__}: {e}", flush=True
       )
-      if r.status_code == 200 and "main_id" in r.text:
-        verified = True
-        lines = [l.strip() for l in r.text.strip().splitlines() if l.strip()]
-        if len(lines) > 1:
-          sim_hit = True
-          sim_txt = lines[1].replace('"', "")
-          if any(k in sim_txt.upper() for k in KNOWN):
-            return "KNOWN", sim_txt
-        break
-      time.sleep(2.0 * (attempt + 1))
-    except Exception:
       time.sleep(2.0 * (attempt + 1))
 
   if not verified:
-    return "SKIP", "UNVERIFIED"
+    return "SKIP", "SIMBAD_UNREACHABLE"
 
   try:
     vz = Vizier(row_limit=3)
-    vz.TIMEOUT = 6
+    vz.TIMEOUT = 8
     vres = vz.query_region(
-        SkyCoord(ra=ra * u.deg, dec=dec * u.deg),
-        radius=rad_arcsec * u.arcsec,
-        catalog=["B/vsx/vsx", "VII/294"],
+        coord, radius=rad_arcsec * u.arcsec, catalog=["B/vsx/vsx", "VII/294"]
     )
     if vres is not None and len(vres) > 0:
       return "KNOWN", "VSX_OR_TOI"
@@ -123,12 +109,18 @@ def save_tess(row):
     STATS["simbad_match"] += 1
     print(
         f"  [TESS SIMBAD_MATCH | {kat:<18}] {row['obj_id']:<16} |"
-        f" RA={row['ra']} DEC={row['dec']} | {row['metrics']}",
+        f" RA={row['ra']} DEC={row['dec']} | {row['metrics']} |"
+        f" {row['simbad_detail']}",
         flush=True,
     )
 
 
-print("=== OVERENY LOVEC TESS (V11 | 5.5H BLOK) SPUSTENY ===", flush=True)
+print("=== LOVEC TESS (V15 SAFE | 5.5H) SPUSTENY ===", flush=True)
+t_grp, t_det = check_simbad_vsx(10.6847, 41.2687, rad_arcsec=15.0)
+print(f"[SIMBAD TEST M31] -> {t_grp} ({t_det})", flush=True)
+t_grp2, t_det2 = check_simbad_vsx(180.1234, 65.4321, rad_arcsec=5.0)
+print(f"[SIMBAD TEST EMPTY] -> {t_grp2} ({t_det2})", flush=True)
+
 t0 = time.time()
 t_end = t0 + 5.5 * 3600.0
 rng = random.Random(int(time.time()))
@@ -220,7 +212,7 @@ while time.time() < t_end:
                 "match_group": grp,
                 "simbad_detail": det,
             })
-          time.sleep(0.8)
+          time.sleep(0.5)
 
       except Exception:
         pass
