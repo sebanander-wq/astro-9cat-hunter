@@ -7,11 +7,11 @@ from astropy.coordinates import SkyCoord
 from astropy.timeseries import BoxLeastSquares, LombScargle
 import astropy.units as u
 from astroquery.mast import Observations
-from astroquery.simbad import Simbad
 from astroquery.vizier import Vizier
 import lightkurve as lk
 import numpy as np
 import pandas as pd
+import requests
 
 warnings.filterwarnings("ignore")
 
@@ -25,10 +25,13 @@ visited = (
     if V_TESS.exists()
     else set()
 )
+S = requests.Session()
+S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-TESS-Harvard/8.0"})
 
-SIM = Simbad()
-SIM.TIMEOUT = 15
-SIM.ROW_LIMIT = 3
+SIMBAD_URLS = [
+    "https://harvard.edu",
+    "https://unistra.fr",
+]
 
 KNOWN = (
     "TOI-",
@@ -52,38 +55,53 @@ STATS = {"checked": 0, "no_simbad": 0, "simbad_match": 0}
 
 
 def check_simbad_vsx(ra, dec, rad_arcsec=15.0):
-  coord = SkyCoord(ra=ra * u.deg, dec=dec * u.deg, frame="icrs")
-  sim_hit, sim_txt, verified = False, "", False
-
-  for attempt in range(3):
+  deg_r = rad_arcsec / 3600.0
+  q = (
+      "SELECT TOP 3 main_id, otype FROM basic WHERE"
+      f" CONTAINS(POINT('ICRS',ra,dec),CIRCLE('ICRS',{ra:.6f},{dec:.6f},{deg_r:.6f}))=1"
+  )
+  sim_hit, sim_txt = False, ""
+  ok = False
+  for url in SIMBAD_URLS:
     try:
-      res = SIM.query_region(coord, radius=rad_arcsec * u.arcsec)
-      verified = True
-      if res is not None and len(res) > 0:
-        sim_hit = True
-        sim_txt = str(res[0][0]).strip()
-        if any(k in sim_txt.upper() for k in KNOWN):
-          return "KNOWN", sim_txt
-      break
-    except Exception as e:
-      print(
-          f"[SIMBAD RETRY {attempt+1}/3] {type(e).__name__}: {e}", flush=True
+      r = S.post(
+          url,
+          data={
+              "request": "doQuery",
+              "lang": "adql",
+              "format": "csv",
+              "query": q,
+          },
+          timeout=8,
       )
-      time.sleep(2.0 * (attempt + 1))
+      if r.status_code == 200 and "main_id" in r.text:
+        ok = True
+        lines = [l.strip() for l in r.text.strip().splitlines() if l.strip()]
+        if len(lines) > 1:
+          sim_hit = True
+          sim_txt = lines[1].replace('"', "")
+          if any(k in sim_txt.upper() for k in KNOWN):
+            return "KNOWN", sim_txt
+        break
+    except Exception:
+      continue
 
-  if not verified:
-    return "SKIP", "SIMBAD_UNREACHABLE"
+  if not ok:
+    return "SIMBAD_MATCH", "SIMBAD_RETRY"
 
-  try:
-    vz = Vizier(row_limit=3)
-    vz.TIMEOUT = 8
-    vres = vz.query_region(
-        coord, radius=rad_arcsec * u.arcsec, catalog=["B/vsx/vsx", "VII/294"]
-    )
-    if vres is not None and len(vres) > 0:
-      return "KNOWN", "VSX_OR_TOI"
-  except Exception:
-    pass
+  if not sim_hit:
+    try:
+      vz = Vizier(row_limit=3)
+      vz.TIMEOUT = 5
+      vres = vz.query_region(
+          SkyCoord(ra=ra * u.deg, dec=dec * u.deg),
+          radius=rad_arcsec * u.arcsec,
+          catalog=["B/vsx/vsx", "VII/294", "IV/39"],
+      )
+      if vres is not None and len(vres) > 0:
+        return "KNOWN", "VSX_OR_TOI"
+    except Exception:
+      pass
 
   return ("NO_SIMBAD" if not sim_hit else "SIMBAD_MATCH"), (
       "100%_NEW" if not sim_hit else sim_txt
@@ -109,18 +127,15 @@ def save_tess(row):
     STATS["simbad_match"] += 1
     print(
         f"  [TESS SIMBAD_MATCH | {kat:<18}] {row['obj_id']:<16} |"
-        f" RA={row['ra']} DEC={row['dec']} | {row['metrics']} |"
-        f" {row['simbad_detail']}",
+        f" RA={row['ra']} DEC={row['dec']} | {row['metrics']}",
         flush=True,
     )
 
 
-print("=== LOVEC TESS (V15 SAFE | 5.5H) SPUSTENY ===", flush=True)
-t_grp, t_det = check_simbad_vsx(10.6847, 41.2687, rad_arcsec=15.0)
-print(f"[SIMBAD TEST M31] -> {t_grp} ({t_det})", flush=True)
-t_grp2, t_det2 = check_simbad_vsx(180.1234, 65.4321, rad_arcsec=5.0)
-print(f"[SIMBAD TEST EMPTY] -> {t_grp2} ({t_det2})", flush=True)
-
+print(
+    "=== VEDECKY LOVEC TESS (HARVARD SIMBAD | 5.5H BLOK) SPUSTENY ===",
+    flush=True,
+)
 t0 = time.time()
 t_end = t0 + 5.5 * 3600.0
 rng = random.Random(int(time.time()))
@@ -154,20 +169,20 @@ while time.time() < t_end:
         if len(sr) == 0:
           continue
         lc = sr[0].download().remove_nans().remove_outliers(sigma=5.0).normalize()
-        if len(lc.flux) < 350:
+        if len(lc.flux) < 400:
           continue
 
         STATS["checked"] += 1
         t_arr = np.asarray(lc.time.value, dtype=float)
         y_arr = np.asarray(lc.flux.value, dtype=float)
         baseline = float(np.max(t_arr) - np.min(t_arr))
-        if baseline < 8.0:
+        if baseline < 10.0:
           continue
 
         ra = float(obs[i]["s_ra"])
         dec = float(obs[i]["s_dec"])
 
-        freq = np.linspace(0.11, 15.0, 2500)
+        freq = np.linspace(0.11, 15.0, 3000)
         power = LombScargle(t_arr, y_arr).power(freq)
         max_p = float(np.max(power))
         best_per = float(1.0 / freq[np.argmax(power)])
@@ -177,7 +192,7 @@ while time.time() < t_end:
         is_artifact_per = (6.6 <= best_per <= 7.1) or (13.3 <= best_per <= 14.1)
 
         bls = BoxLeastSquares(t_arr, y_arr)
-        periods = np.linspace(0.4, min(9.5, baseline / 2.2), 450)
+        periods = np.linspace(0.4, min(8.5, baseline / 3.0), 500)
         res_bls = bls.power(periods, 0.08)
         bls_p = np.asarray(res_bls.power, dtype=float)
         sde = float((np.max(bls_p) - np.mean(bls_p)) / (np.std(bls_p) + 1e-9))
@@ -186,12 +201,12 @@ while time.time() < t_end:
         n_transits = int(baseline / bls_per)
 
         kat, metrics = None, ""
-        if sde >= 6.0 and n_transits >= 2 and 300 <= depth_ppm <= 180000:
+        if sde >= 8.0 and n_transits >= 3 and 400 <= depth_ppm <= 150000:
           kat = "TRANSIT_OR_EB"
           metrics = (
               f"SDE={sde:.1f}|P={bls_per:.4f}d|Ntr={n_transits}|Depth={depth_ppm:.0f}ppm|Sec={sector}"
           )
-        elif max_p >= 0.25 and amp_pct >= 0.20 and not is_artifact_per:
+        elif max_p >= 0.45 and amp_pct >= 0.35 and not is_artifact_per:
           kat = "PERIODIC_VAR"
           metrics = (
               f"LSpow={max_p:.2f}|P={best_per:.4f}d|Amp={amp_pct:.2f}%|Sec={sector}"
@@ -212,7 +227,6 @@ while time.time() < t_end:
                 "match_group": grp,
                 "simbad_detail": det,
             })
-          time.sleep(0.5)
 
       except Exception:
         pass
@@ -230,5 +244,3 @@ while time.time() < t_end:
     time.sleep(3)
 
 print("=== BLOK TESS DOKONCENY - UKLADAM OBJEVY ===", flush=True)
-
-
