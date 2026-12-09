@@ -5,9 +5,9 @@ import time
 import warnings
 from astropy.coordinates import SkyCoord
 import astropy.units as u
-from astroquery.simbad import Simbad
 from astroquery.vizier import Vizier
 import pandas as pd
+import requests
 
 warnings.filterwarnings("ignore")
 
@@ -16,15 +16,19 @@ NO_SIM_DIR = OUT / "NO_SIMBAD"
 NO_SIM_DIR.mkdir(parents=True, exist_ok=True)
 V_RECHECK = OUT / "visited_recheck_ids.txt"
 
-checked_ids = (
+visited = (
     set(V_RECHECK.read_text(encoding="utf-8").splitlines())
     if V_RECHECK.exists()
     else set()
 )
 
-SIM = Simbad()
-SIM.TIMEOUT = 15
-SIM.ROW_LIMIT = 3
+S = requests.Session()
+S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-Recheck-Harvard/16.0"})
+
+SIMBAD_URLS = [
+    "https://harvard.edu",
+    "https://unistra.fr",
+]
 
 KNOWN = (
     "TOI-",
@@ -44,208 +48,159 @@ KNOWN = (
     "BH",
     "CV*",
 )
-CAT_COUNTS = {}
 
 
-def verify_coord(ra, dec, rad_arcsec=12.0):
-  coord = SkyCoord(ra=ra * u.deg, dec=dec * u.deg, frame="icrs")
-  sim_hit, sim_txt, verified = False, "", False
-
-  for attempt in range(3):
-    try:
-      res = SIM.query_region(coord, radius=rad_arcsec * u.arcsec)
-      verified = True
-      if res is not None and len(res) > 0:
-        sim_hit = True
-        sim_txt = str(res[0][0]).strip()
-        if any(k in sim_txt.upper() for k in KNOWN):
-          return "KNOWN", sim_txt
-      break
-    except Exception:
-      time.sleep(2.0 * (attempt + 1))
-
-  if not verified:
-    return "UNVERIFIED", "RETRY_LATER"
-
+def parse_ra_dec(val):
+  if pd.isna(val):
+    return None
+  s = str(val).strip()
   try:
-    vz = Vizier(row_limit=3)
-    vz.TIMEOUT = 8
-    vres = vz.query_region(
-        coord, radius=rad_arcsec * u.arcsec, catalog=["B/vsx/vsx", "VII/294"]
-    )
-    if vres is not None and len(vres) > 0:
-      return "KNOWN", "VSX_OR_TOI"
-  except Exception:
-    pass
+    return float(s)
+  except ValueError:
+    m = re.search(r"[-+]?\d+(?:\.\d+)?", s)
+    return float(m.group(0)) if m else None
 
-  return ("NO_SIMBAD" if not sim_hit else "SIMBAD_MATCH"), (
-      "100%_NEW" if not sim_hit else sim_txt
+
+def check_simbad_fast(ra, dec, rad_arcsec=12.0):
+  deg_r = rad_arcsec / 3600.0
+  q = (
+      "SELECT TOP 3 main_id, otype FROM basic WHERE"
+      f" CONTAINS(POINT('ICRS',ra,dec),CIRCLE('ICRS',{ra:.6f},{dec:.6f},{deg_r:.6f}))=1"
   )
-
-
-def extract_clean_rows():
-  candidates = []
-  seen_local = set()
-  csv_files = list(OUT.glob("*_SIMBAD_MATCH_ALL.csv")) + list(
-      (OUT / "SIMBAD_MATCH").glob("*.csv")
-  )
-
-  for fpath in csv_files:
-    if not fpath.exists():
-      continue
+  for url in SIMBAD_URLS:
     try:
-      lines = fpath.read_text(encoding="utf-8", errors="ignore").splitlines()
+      r = S.post(
+          url,
+          data={
+              "request": "doQuery",
+              "lang": "adql",
+              "format": "csv",
+              "query": q,
+          },
+          timeout=8,
+      )
+      if r.status_code == 200 and "main_id" in r.text:
+        lines = [l.strip() for l in r.text.strip().splitlines() if l.strip()]
+        if len(lines) > 1:
+          sim_txt = lines[1].replace('"', "")
+          if any(k in sim_txt.upper() for k in KNOWN):
+            return "KNOWN", sim_txt
+          return "SIMBAD_MATCH", sim_txt
+        return "NO_SIMBAD", "100%_NEW"
     except Exception:
       continue
+  return "RETRY", "API_TIMEOUT"
 
-    for line in lines:
-      # Bezpecne zachyti len riadky zacinajuce ISO datumom (ignoruje rozbite HTML riadky)
-      if not re.match(r"^202\d-\d{2}-\d{2}T", line):
+
+print("=== RYCHLY SPATNY OVEROVAC (HARVARD SIMBAD) SPUSTENY ===", flush=True)
+t0 = time.time()
+t_end = t0 + 5.5 * 3600.0
+
+candidates = []
+for csv_file in sorted(OUT.rglob("*.csv")):
+  if "NO_SIMBAD" in csv_file.parts:
+    continue
+  try:
+    df = pd.read_csv(csv_file, on_bad_lines="skip")
+    if "ra" not in df.columns or "dec" not in df.columns:
+      continue
+    for _, r in df.iterrows():
+      oid = str(r.get("obj_id", "")).strip()
+      if not oid or oid in visited:
         continue
-      parts = line.split(",")
-      if len(parts) < 9:
+      ra = parse_ra_dec(r.get("ra"))
+      dec = parse_ra_dec(r.get("dec"))
+      if ra is None or dec is None:
         continue
-
-      utc, source, category, obj_id, ra_s, dec_s, vis_sk, metrics = parts[:8]
-      obj_id = obj_id.strip()
-      if not obj_id or obj_id in checked_ids or obj_id in seen_local:
-        continue
-
-      try:
-        ra = float(ra_s)
-        dec = float(dec_s)
-      except ValueError:
-        continue
-
-      # Prioritne skore: slabsie hviezdy (G >= 14.0), vysoke RUWE, TESS a FINK maju najvyssiu sancu na NO_SIMBAD
-      prio = 0
-      if "TESS" in source or "FINK" in source or "FAINT" in source:
-        prio += 100
-      m_g = re.search(r"G=([0-9.]+)", metrics)
-      if m_g:
-        g_val = float(m_g.group(1))
-        if g_val >= 15.0:
-          prio += 80
-        elif g_val >= 13.5:
-          prio += 40
-        else:
-          prio -= 20  # Velmi jasne hviezdy G < 13.5 su takmer vzdy v SIMBADe
-      m_ruwe = re.search(r"RUWE=([0-9.]+)", metrics)
-      if m_ruwe and float(m_ruwe.group(1)) >= 10.0:
-        prio += 25
-
-      seen_local.add(obj_id)
       candidates.append({
-          "prio": prio,
-          "utc": utc.strip(),
-          "source": source.strip(),
-          "category": category.strip(),
-          "obj_id": obj_id,
+          "source": str(r.get("source", csv_file.stem)),
+          "category": str(r.get("category", "UNCATEGORIZED")),
+          "obj_id": oid,
           "ra": round(ra, 6),
           "dec": round(dec, 6),
-          "visible_sk": vis_sk.strip(),
-          "metrics": metrics.strip(),
+          "metrics": str(r.get("metrics", "")),
       })
+  except Exception:
+    continue
 
-  candidates.sort(key=lambda x: x["prio"], reverse=True)
-  return candidates
+# Odstranenie duplicit podla obj_id
+uniq = {}
+for c in candidates:
+  if c["obj_id"] not in uniq:
+    uniq[c["obj_id"]] = c
+todo = list(uniq.values())
 
+print(f"Unikatnych kandidatov na overenie: {len(todo):,}", flush=True)
 
-def save_verified_no_simbad(row):
-  source = row["source"].upper()
-  if "GAIA" in source:
-    prefix = "GAIA"
-  elif "TESS" in source:
-    prefix = "TESS"
-  elif "FINK" in source or "ZTF" in source:
-    prefix = "FINK"
-  else:
-    prefix = "ASTRO"
+checked, found_new = 0, 0
+all_new_file = NO_SIM_DIR / "00_VSETKY_NO_SIMBAD_PREHLED.csv"
 
-  kat = row["category"]
-  out_row = {
-      "utc_verified": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-      "orig_utc": row["utc"],
-      "source": row["source"],
-      "category": kat,
-      "obj_id": row["obj_id"],
-      "ra": row["ra"],
-      "dec": row["dec"],
-      "visible_sk": row["visible_sk"],
-      "metrics": row["metrics"],
-      "match_group": "NO_SIMBAD",
-      "simbad_detail": "100%_NEW_VERIFIED",
-  }
-  df = pd.DataFrame([out_row])
-
-  # 1. Hlavny prehladovy subor v OBJEVY/NO_SIMBAD/
-  master_file = NO_SIM_DIR / "00_VSETKY_NO_SIMBAD_PREHLED.csv"
-  df.to_csv(master_file, mode="a", header=not master_file.exists(), index=False)
-
-  # 2. Subor podla zdroja v OBJEVY/
-  src_all_file = OUT / f"{prefix}_NO_SIMBAD_ALL.csv"
-  df.to_csv(
-      src_all_file, mode="a", header=not src_all_file.exists(), index=False
-  )
-
-  # 3. Konkretny subor kategorie v OBJEVY/NO_SIMBAD/
-  cat_file = NO_SIM_DIR / f"{prefix}_NO_SIMBAD_{kat}.csv"
-  df.to_csv(cat_file, mode="a", header=not cat_file.exists(), index=False)
-
-  key = f"{prefix} -> {kat}"
-  CAT_COUNTS[key] = CAT_COUNTS.get(key, 0) + 1
-  print(
-      f"  [NOVY NO_SIMBAD | {key:<32}] {row['obj_id']:<28} | RA={row['ra']}"
-      f" DEC={row['dec']} | {row['metrics']}",
-      flush=True,
-  )
-
-
-print(
-    "=== SPATNY OVEROVAC STARYCH SUBOROV (CISTE NO_SIMBAD DO KATEGORII) ===",
-    flush=True,
-)
-t0 = time.time()
-t_end = t0 + 5.2 * 3600.0
-
-cands = extract_clean_rows()
-print(
-    f"Najdenych unikatnych kandidatov na overenie: {len(cands):,}", flush=True
-)
-
-checked_now = 0
-found_now = 0
-
-for c in cands:
+for item in todo:
   if time.time() >= t_end:
     break
-
-  oid = c["obj_id"]
-  checked_ids.add(oid)
+  oid = item["obj_id"]
+  visited.add(oid)
   with open(V_RECHECK, "a", encoding="utf-8") as f:
     f.write(oid + "\n")
 
-  grp, det = verify_coord(c["ra"], c["dec"], rad_arcsec=12.0)
-  checked_now += 1
+  checked += 1
+  status, det = check_simbad_fast(item["ra"], item["dec"], rad_arcsec=12.0)
 
-  if grp == "NO_SIMBAD":
-    found_now += 1
-    save_verified_no_simbad(c)
+  if status == "NO_SIMBAD":
+    # Doplnkova kontrola katalogu VSX/TOI len pre ciste NO_SIMBAD
+    try:
+      vz = Vizier(row_limit=3)
+      vz.TIMEOUT = 5
+      vres = vz.query_region(
+          SkyCoord(ra=item["ra"] * u.deg, dec=item["dec"] * u.deg),
+          radius=12.0 * u.arcsec,
+          catalog=["B/vsx/vsx", "VII/294"],
+      )
+      if vres is not None and len(vres) > 0:
+        status = "KNOWN"
+    except Exception:
+      pass
 
-  if checked_now % 50 == 0:
-    mins = int((time.time() - t0) // 60)
+  if status == "NO_SIMBAD":
+    found_new += 1
+    kat = re.sub(r"[^A-Za-z0-9_-]", "_", item["category"])
+    row_out = {
+        "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "source": item["source"],
+        "category": kat,
+        "obj_id": oid,
+        "ra": item["ra"],
+        "dec": item["dec"],
+        "visible_sk": item["dec"] > -15.0,
+        "metrics": item["metrics"],
+        "match_group": "NO_SIMBAD",
+        "simbad_detail": det,
+    }
+    df_row = pd.DataFrame([row_out])
+    df_row.to_csv(
+        all_new_file, mode="a", header=not all_new_file.exists(), index=False
+    )
+    cat_file = NO_SIM_DIR / f"RECHECK_NO_SIMBAD_{kat}.csv"
+    df_row.to_csv(
+        cat_file, mode="a", header=not cat_file.exists(), index=False
+    )
     print(
-        f"[RECHECK {mins:>3}m] Preverenych: {checked_now:,} / {len(cands):,} |"
-        f" Najdenych NO_SIMBAD: {found_now}",
+        f"  [NOVY NO_SIMBAD #{found_new:<4} | {kat:<18}] {oid:<22} |"
+        f" RA={item['ra']} DEC={item['dec']} | {item['metrics']}",
         flush=True,
     )
 
-  time.sleep(0.45)
+  if checked % 100 == 0:
+    mins = int((time.time() - t0) // 60)
+    print(
+        f"[RECHECK {mins:>3}m] Preverenych: {checked:,} / {len(todo):,} |"
+        f" Najdenych NO_SIMBAD: {found_new}",
+        flush=True,
+    )
+  time.sleep(0.15)
 
-print("\n=== SUHRN OVERENYCH NO_SIMBAD PODLA KATEGORII ===", flush=True)
-for k, v in sorted(CAT_COUNTS.items()):
-  print(f"  * {k:<35}: {v} objavov", flush=True)
 print(
-    f"CELKOM ULOZENYCH NOVYCH NO_SIMBAD OBJEVOV: {found_now}",
+    f"=== BLOK DOKONCENY: Preverenych {checked:,}, ulozenych NO_SIMBAD:"
+    f" {found_new} ===",
     flush=True,
 )
