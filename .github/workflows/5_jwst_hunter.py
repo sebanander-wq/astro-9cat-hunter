@@ -4,7 +4,6 @@ import random
 import time
 import warnings
 from astropy.coordinates import SkyCoord
-from astropy.io import fits
 from astropy.table import Table
 import astropy.units as u
 from astroquery.mast import Observations
@@ -26,7 +25,7 @@ visited = (
     else set()
 )
 S = requests.Session()
-S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-JWST-Deep/3.0"})
+S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-JWST-HighZ/4.1"})
 
 SIMBAD_HARVARD = "https://harvard.edu"
 SKIP_TARGETS = (
@@ -44,10 +43,34 @@ SKIP_TARGETS = (
     "DARK",
     "FLAT",
 )
-STATS = {"catalogs": 0, "high_z": 0, "yso": 0, "simbad_match": 0}
+DEEP_FIELDS = (
+    "JADES",
+    "GOODS",
+    "CEERS",
+    "EGS",
+    "UNCOVER",
+    "ABELL",
+    "GLASS",
+    "PRIMER",
+    "UDS",
+    "COSMOS",
+    "SMACS",
+    "MACS",
+    "NGDEEP",
+    "CANUCS",
+    "PEARLS",
+    "NEP",
+)
+STATS = {
+    "catalogs": 0,
+    "ultra_high_z": 0,
+    "high_z": 0,
+    "yso": 0,
+    "simbad_match": 0,
+}
 
 
-def check_simbad_ned(ra, dec, rad_arcsec=4.0):
+def check_simbad_ned_hst(ra, dec, rad_arcsec=3.5):
   deg_r = rad_arcsec / 3600.0
   q = (
       "SELECT TOP 2 main_id, otype FROM basic WHERE"
@@ -67,26 +90,30 @@ def check_simbad_ned(ra, dec, rad_arcsec=4.0):
     if r.status_code == 200 and "main_id" in r.text:
       lines = [l.strip() for l in r.text.strip().splitlines() if l.strip()]
       if len(lines) > 1:
-        return "SIMBAD_MATCH", lines[1].replace('"', "")
+        return "SIMBAD_MATCH", lines[1].replace('"', ""), False
     else:
-      return "SKIP", "HTTP_ERR"
+      return "SKIP", "HTTP_ERR", False
   except Exception:
-    return "SKIP", "TIMEOUT"
+    return "SKIP", "TIMEOUT", False
 
+  hst_dropout = True
   try:
     vz = Vizier(row_limit=2)
     vz.TIMEOUT = 8
     vres = vz.query_region(
         SkyCoord(ra=ra * u.deg, dec=dec * u.deg),
         radius=rad_arcsec * u.arcsec,
-        catalog=["VII/258", "II/371"],
+        catalog=["VII/258", "II/371", "B/hst/hstlog", "II/349/ps1"],
     )
     if vres is not None and len(vres) > 0:
-      return "SIMBAD_MATCH", "NED_OR_CAT_KNOWN"
+      keys = list(vres.keys())
+      if any("VII/258" in k or "II/371" in k for k in keys):
+        return "SIMBAD_MATCH", "NED_OR_CAT_KNOWN", False
+      hst_dropout = False
   except Exception:
     pass
 
-  return "NO_SIMBAD", "100%_NEW_JWST"
+  return "NO_SIMBAD", "100%_NEW_JWST", hst_dropout
 
 
 def save_jwst(row):
@@ -98,12 +125,14 @@ def save_jwst(row):
   df.to_csv(cat_file, mode="a", header=not cat_file.exists(), index=False)
 
   if grp == "NO_SIMBAD":
-    if kat == "HIGH_Z_CANDIDATE":
+    if kat == "ULTRA_HIGH_Z_DROPOUT":
+      STATS["ultra_high_z"] += 1
+    elif kat == "HIGH_Z_CANDIDATE":
       STATS["high_z"] += 1
     else:
       STATS["yso"] += 1
     print(
-        f"  [JWST NO_SIMBAD | {kat:<17}] {row['obj_id']:<26} | RA={row['ra']}"
+        f"  [JWST NO_SIMBAD | {kat:<20}] {row['obj_id']:<26} | RA={row['ra']}"
         f" DEC={row['dec']} | {row['metrics']}",
         flush=True,
     )
@@ -112,7 +141,8 @@ def save_jwst(row):
 
 
 print(
-    "=== OSTRY DEEP-FIELD LOVEC JWST (5.5H BLOK | HIGH-Z + YSO) SPUSTENY ===",
+    "=== LOVEC NAJSTARSICH GALAXII JWST (5.5H | JADES/CEERS/UNCOVER + HST"
+    " DROPOUT) ===",
     flush=True,
 )
 t0 = time.time()
@@ -126,16 +156,35 @@ try:
       calib_level=3,
       dataRights="PUBLIC",
   )
-  print(f"Najdenych verejnych NIRCam poli: {len(obs):,}", flush=True)
+  deep_idxs = []
+  other_idxs = []
+  for idx in range(len(obs)):
+    tname = str(obs[idx]["target_name"]).upper()
+    texp = float(obs[idx]["t_exptime"] or 0.0)
+    if any(s in tname for s in SKIP_TARGETS):
+      continue
+    if any(d in tname for d in DEEP_FIELDS) or texp >= 1500.0:
+      deep_idxs.append(idx)
+    else:
+      other_idxs.append(idx)
+  print(
+      f"Najdenych NIRCam poli: {len(obs):,} (Hlboke kozmologicke polia:"
+      f" {len(deep_idxs):,})",
+      flush=True,
+  )
 except Exception as e:
   print(f"Chyba MAST dopytu: {e}", flush=True)
-  obs = []
+  obs, deep_idxs, other_idxs = [], [], []
 
 while time.time() < t_end and len(obs) > 0:
-  idx = rng.randint(0, len(obs) - 1)
+  pool = deep_idxs if (deep_idxs and rng.random() < 0.85) else other_idxs
+  if not pool:
+    break
+  idx = rng.choice(pool)
   row_obs = obs[idx]
   obs_id = str(row_obs["obs_id"]).strip()
   target_name = str(row_obs["target_name"]).strip()
+  texp = float(row_obs["t_exptime"] or 0.0)
 
   if not obs_id or obs_id in visited:
     continue
@@ -179,8 +228,12 @@ while time.time() < t_end and len(obs) > 0:
     if not ra_col or not dec_col or len(tbl) == 0:
       continue
 
-    sample_idxs = rng.sample(range(len(tbl)), min(25, len(tbl)))
+    sample_idxs = rng.sample(range(len(tbl)), min(30, len(tbl)))
     filt = str(row_obs["filters"])
+    is_long_wave = any(
+        w in filt.upper() for w in ("F200W", "F277W", "F356W", "F444W")
+    )
+
     for si in sample_idxs:
       if time.time() >= t_end:
         break
@@ -192,9 +245,15 @@ while time.time() < t_end and len(obs) > 0:
       gal_b = abs(
           SkyCoord(ra=ra * u.deg, dec=dec * u.deg).galactic.b.deg
       )
-      kat = "HIGH_Z_CANDIDATE" if gal_b > 20.0 else "STAR_FORMING_YSO"
+      grp, det, hst_drop = check_simbad_ned_hst(ra, dec, rad_arcsec=3.5)
 
-      grp, det = check_simbad_ned(ra, dec, rad_arcsec=4.0)
+      if gal_b > 20.0 and hst_drop and is_long_wave:
+        kat = "ULTRA_HIGH_Z_DROPOUT"
+      elif gal_b > 20.0:
+        kat = "HIGH_Z_CANDIDATE"
+      else:
+        kat = "STAR_FORMING_YSO"
+
       if grp in ("NO_SIMBAD", "SIMBAD_MATCH"):
         save_jwst({
             "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -205,22 +264,22 @@ while time.time() < t_end and len(obs) > 0:
             "dec": round(dec, 6),
             "visible_sk": dec > -15.0,
             "metrics": (
-                f"Filter={filt}|Target={target_name}|GalB={gal_b:.1f}deg"
+                f"Filter={filt}|Target={target_name}|Texp={texp:.0f}s|GalB={gal_b:.1f}deg|HSTdrop={hst_drop}"
             ),
             "match_group": grp,
             "simbad_detail": det,
         })
-      time.sleep(0.25)
+      time.sleep(0.2)
 
   except Exception:
     pass
 
   mins = int((time.time() - t0) // 60)
   print(
-      f"[JWST {mins:>3}m] Katalogov: {STATS['catalogs']} | HIGH_Z (stare"
-      f" galaxie): {STATS['high_z']} | YSO (mlade): {STATS['yso']} | SIMBAD:"
-      f" {STATS['simbad_match']}",
+      f"[JWST {mins:>3}m] Katalogov: {STATS['catalogs']} | ULTRA_HIGH_Z (z>10"
+      f" dropout): {STATS['ultra_high_z']} | HIGH_Z: {STATS['high_z']} | YSO:"
+      f" {STATS['yso']}",
       flush=True,
   )
 
-print("=== 5.5H BLOK JWST DOKONCENY - UKLADAM OBJEVY ===", flush=True)
+print("=== 5.5H BLOK JWST HIGH-Z DOKONCENY - UKLADAM OBJEVY ===", flush=True)
