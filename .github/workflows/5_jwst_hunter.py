@@ -4,7 +4,10 @@ import random
 import shutil
 import time
 import warnings
+from astropy.coordinates import SkyCoord
 from astropy.table import Table
+import astropy.units as u
+from astroquery.ipac.ned import Ned
 from astroquery.mast import Observations
 import numpy as np
 import pandas as pd
@@ -22,37 +25,50 @@ visited = (
     else set()
 )
 S = requests.Session()
-S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-JWST/1.0"})
-SIMBAD_TAP_URL = "https://" + "simbad.cds.unistra.fr/simbad/sim-tap/sync"
+S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-JWST/2.0"})
 
+SIMBAD_HARVARD = "https://harvard.edu"
+SIMBAD_CDS = "https://unistra.fr"
 
-def is_unclassified_simbad(ra, dec, rad_arcsec=3.0):
+def is_unclassified(ra, dec, rad_arcsec=3.0):
   deg_r = rad_arcsec / 3600.0
   q = (
       "SELECT TOP 1 main_id FROM basic WHERE"
       f" CONTAINS(POINT('ICRS',ra,dec),CIRCLE('ICRS',{ra:.6f},{dec:.6f},{deg_r:.6f}))=1"
   )
+
+  # 1. Skusime Harvardske zrkadlo SIMBAD, potom CDS Strasburg
+  for url in (SIMBAD_HARVARD, SIMBAD_CDS):
+    try:
+      r = S.post(
+          url,
+          data={
+              "request": "doQuery",
+              "lang": "adql",
+              "format": "csv",
+              "query": q,
+          },
+          timeout=10,
+      )
+      if r.status_code == 200 and "main_id" in r.text:
+        lines = [l.strip() for l in r.text.strip().splitlines() if l.strip()]
+        return len(lines) <= 1
+    except Exception:
+      continue
+
+  # 2. Ak su obe zrkadla SIMBAD docasne pretazene, overime proti NASA NED
   try:
-    r = S.post(
-        SIMBAD_TAP_URL,
-        data={
-            "request": "doQuery",
-            "lang": "adql",
-            "format": "csv",
-            "query": q,
-        },
-        timeout=10,
+    ned_res = Ned.query_region(
+        SkyCoord(ra=ra * u.deg, dec=dec * u.deg), radius=rad_arcsec * u.arcsec
     )
-    if r.status_code == 200 and "main_id" in r.text:
-      lines = [l.strip() for l in r.text.strip().splitlines() if l.strip()]
-      return len(lines) <= 1
-  except Exception:
-    pass
+    return ned_res is None or len(ned_res) == 0
+  except Exception as e:
+    if "No object found" in str(e):
+      return True
   return False
 
-
 print(
-    "=== LOVEC JWST EARLY UNIVERSE (NASA MAST NIRCAM KATALOGY) SPUSTENY ===",
+    "=== LOVEC JWST EARLY UNIVERSE v2.0 (HARVARD SIMBAD + NASA NED) SPUSTENY ===",
     flush=True,
 )
 obs = Observations.query_criteria(
@@ -71,6 +87,7 @@ obs_df = (
     obs.to_pandas().sample(frac=1.0, random_state=int(time.time())).head(40)
 )
 found_total = 0
+
 for _, row in obs_df.iterrows():
   obs_id = str(row.get("obs_id", ""))
   if not obs_id or obs_id in visited:
@@ -136,7 +153,7 @@ for _, row in obs_df.iterrows():
 
     for idx_s, sr in sub.head(15).iterrows():
       ra, dec = float(sr[ra_col]), float(sr[dec_col])
-      if is_unclassified_simbad(ra, dec, rad_arcsec=3.0):
+      if is_unclassified(ra, dec, rad_arcsec=3.0):
         found_total += 1
         out_row = pd.DataFrame([{
             "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -168,4 +185,3 @@ print(
     f"=== JWST BLOK DOKONCENY | NOVYCH NEZARADENYCH OBJEKTOV: {found_total} ===",
     flush=True,
 )
-
