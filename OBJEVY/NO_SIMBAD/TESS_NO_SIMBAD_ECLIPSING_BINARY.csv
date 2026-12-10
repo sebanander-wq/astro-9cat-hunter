@@ -1,0 +1,2 @@
+utc,source,category,obj_id,ra,dec,visible_sk,metrics,match_group,simbad_detail
+2026-12-10T03:13:10+00:00,GITHUB_TESS,ECLIPSING_BINARY,TIC 161685680,235.524607,59.858389,True,SDE=12.7|P=3.7378d|Depth=8.14%|TESS_S77,NO_SIMBAD,100%_NEW
