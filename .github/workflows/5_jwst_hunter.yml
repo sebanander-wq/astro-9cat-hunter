@@ -1,0 +1,39 @@
+name: 5 JWST Early Universe Hunter
+
+on:
+  schedule:
+    - cron: '15 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  hunt-jwst:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install numpy pandas requests astropy astroquery
+
+      - name: Run JWST Hunter
+        run: |
+          python 5_jwst_hunter.py
+
+      - name: Save JWST discoveries
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@https://github.com"
+          git pull --rebase || true
+          git add OBJEVY/
+          git diff --staged --quiet || git commit -m "JWST Early Universe discoveries [skip ci]"
+          git push
