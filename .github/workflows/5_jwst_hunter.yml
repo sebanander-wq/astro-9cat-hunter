@@ -43,5 +43,5 @@ jobs:
           rm -rf jwst_tmp
           git pull --rebase origin main || true
           git add OBJEVY/
-          git diff --staged --quiet || git commit -m "JWST Deep Hunter: pridane HIGH_Z a YSO objavy"
+          git diff --staged --quiet || git commit -m "JWST High-Z Hunter: pridane ULTRA_HIGH_Z a YSO objavy"
           git push
