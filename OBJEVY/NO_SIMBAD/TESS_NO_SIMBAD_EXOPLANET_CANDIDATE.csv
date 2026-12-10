@@ -1,0 +1,2 @@
+utc,source,category,obj_id,ra,dec,visible_sk,metrics,match_group,simbad_detail
+2026-12-09T20:45:09+00:00,GITHUB_TESS,EXOPLANET_CANDIDATE,TIC 1715469667,283.489963,37.38023,True,SDE=8.6|P=6.5106d|Ntr=4|Depth=2991ppm|TESS_S81,NO_SIMBAD,100%_NEW
