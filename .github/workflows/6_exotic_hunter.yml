@@ -1,0 +1,39 @@
+name: 6 Exotic Objects Hunter (TDE, Microlensing, Brown Dwarfs)
+
+on:
+  schedule:
+    - cron: '30 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  hunt-exotic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install numpy pandas requests astropy astroquery
+
+      - name: Run Exotic Hunter
+        run: |
+          python 6_exotic_hunter.py
+
+      - name: Save Exotic discoveries
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@https://github.com"
+          git pull --rebase || true
+          git add OBJEVY/
+          git diff --staged --quiet || git commit -m "Exotic discoveries (TDE/Microlensing/BrownDwarfs) [skip ci]"
+          git push
