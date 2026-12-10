@@ -27,7 +27,7 @@ jobs:
 
       - name: Run Exotic Hunter
         run: |
-          python 6_exotic_hunter.py
+          python .github/workflows/6_exotic_hunter.py
 
       - name: Save Exotic discoveries
         run: |
@@ -37,3 +37,4 @@ jobs:
           git add OBJEVY/
           git diff --staged --quiet || git commit -m "Exotic discoveries (TDE/Microlensing/BrownDwarfs) [skip ci]"
           git push
+
