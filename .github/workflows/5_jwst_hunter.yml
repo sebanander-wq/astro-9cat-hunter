@@ -29,7 +29,7 @@ jobs:
       - name: Install dependencies
         run: |
           pip install --upgrade pip
-          pip install numpy pandas astropy astroquery requests
+          pip install numpy pandas astropy astroquery requests scikit-learn
 
       - name: Run JWST 5.5h Deep Hunter
         run: |
@@ -41,7 +41,10 @@ jobs:
           git config --local user.email "action@github.com"
           git config --local user.name "JWST Deep Hunter Bot"
           rm -rf jwst_tmp
+          git add OBJEVY/
+          git stash push -m "temp-jwst" || true
           git pull --rebase origin main || true
+          git stash pop || true
           git add OBJEVY/
           git diff --staged --quiet || git commit -m "JWST High-Z Hunter: pridane ULTRA_HIGH_Z a YSO objavy"
           git push
