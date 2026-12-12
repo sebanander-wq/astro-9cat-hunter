@@ -1,0 +1,50 @@
+name: 6 - Solar System & Moving Objects Hunter (5.5h)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '45 */6 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: solar-system-hunter-group
+  cancel-in-progress: false
+
+jobs:
+  hunt-solar-system:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install numpy pandas astropy astroquery requests
+
+      - name: Run Solar System & Moving Objects Hunter
+        run: |
+          python -u .github/workflows/6_solar_system_hunter.py
+
+      - name: Save Solar System discoveries
+        if: always()
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "Solar System Hunter Bot"
+          rm -rf sso_tmp
+          git add OBJEVY/
+          git stash push -m "temp-sso" || true
+          git pull --rebase origin main || true
+          git stash pop || true
+          git add OBJEVY/
+          git diff --staged --quiet || git commit -m "Solar System Hunter: pridane NEO, komety a moving objects"
+          git push
