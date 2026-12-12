@@ -10,7 +10,7 @@ import requests
 
 warnings.filterwarnings("ignore")
 
-RUNTIME_SECONDS = 325 * 60  # 5 hodin 25 minut
+RUNTIME_SECONDS = 325 * 60
 START_TIME = time.time()
 
 BASE_DIR = Path("OBJEVY")
@@ -23,6 +23,9 @@ KNOWN_DIR.mkdir(parents=True, exist_ok=True)
 TMP_DIR.mkdir(parents=True, exist_ok=True)
 
 V_JWST = TMP_DIR / "visited_jwst.txt"
+
+VIZIER_TAP_URL = "https://unistra.fr" + "/TAPVizieR/tap/sync"
+SIMBAD_TAP_URL = "https://unistra.fr" + "/simbad/sim-tap/sync"
 
 COLUMNS = [
     "timestamp_utc",
@@ -53,15 +56,13 @@ VISITED = load_visited()
 
 
 def check_simbad_tap(ra, dec):
-  """Priama TAP kontrola v SIMBAD cez oficialny sync endpoint."""
-  tap_url = "https://unistra.fr"
   adql = (
       "SELECT TOP 1 main_id FROM basic WHERE "
       f"1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra}, {dec}, {4.0/3600.0}))"
   )
   try:
     r = requests.post(
-        tap_url,
+        SIMBAD_TAP_URL,
         data={"request": "doQuery", "lang": "adql", "format": "csv", "query": adql},
         timeout=15,
     )
@@ -112,18 +113,16 @@ DEEP_FIELDS = [
 
 
 def scan_jwst_ir_tap():
-  """Priame TAP dotazy na hlboke infracervene/JWST/CatWISE katalogy cez TAPVizieR."""
   field_name, base_ra, base_dec, field_type = random.choice(DEEP_FIELDS)
   ra = base_ra + random.uniform(-0.25, 0.25)
   dec = base_dec + random.uniform(-0.25, 0.25)
 
-  tap_url = "https://unistra.fr"
   table_name = '"II/365/catwise"'
   adql = f"""
     SELECT TOP 60
         objID, RA_ICRS, DE_ICRS, W1mproPM, W2mproPM
     FROM {table_name}
-    WHERE 1=CONTAINS(POINT('ICRS', RA_ICRS, DE_ICRS), CIRCLE('ICRS', {ra}, {dec}, 0.12))
+    WHERE 1=CONTAINS(POINT('ICRS', RA_ICRS, DE_ICRS), CIRCLE('ICRS', {ra}, {dec}, 0.15))
       AND W1mproPM IS NOT NULL AND W2mproPM IS NOT NULL
       AND (W1mproPM - W2mproPM) > 1.35
     """
@@ -131,13 +130,13 @@ def scan_jwst_ir_tap():
   print(f"  -> Skenujem IR/JWST pole {field_name} ({ra:.3f}, {dec:.3f})...")
   try:
     r = requests.post(
-        tap_url,
+        VIZIER_TAP_URL,
         data={"request": "doQuery", "lang": "adql", "format": "csv", "query": adql},
         timeout=25,
     )
     text = r.text.strip()
     if r.status_code != 200 or not text or text.lstrip().startswith("<"):
-      print(f"     [TAP status {r.status_code}, pokracujem]")
+      print(f"     [TAP odpoved {r.status_code}, pokracujem]")
       return
 
     df = pd.read_csv(StringIO(text), comment="#")
@@ -206,3 +205,4 @@ def main():
 
 if __name__ == "__main__":
   main()
+
