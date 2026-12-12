@@ -24,8 +24,8 @@ TMP_DIR.mkdir(parents=True, exist_ok=True)
 
 V_JWST = TMP_DIR / "visited_jwst.txt"
 
-VIZIER_TAP_URL = "https://" + "irsa.ipac.caltech.edu" + "/TAP/sync"                     
-SIMBAD_TAP_URL = "https://" + "simbad.cds.unistra.fr" + "/simbad/sim-tap/sync"
+IRSA_TAP_URL = "https://" + "irsa.ipac.caltech.edu" + "/TAP/sync"
+SIMBAD_TAP_URL = "https://" + "simbad.cfa.harvard.edu" + "/simbad/sim-tap/sync"
 
 COLUMNS = [
     "timestamp_utc",
@@ -77,7 +77,7 @@ def check_simbad_tap(ra, dec):
       return False, "NONE"
   except Exception:
     pass
-  return False, "SIMBAD_CHECK_OK"
+  return False, "SIMBAD_CFA_OK"
 
 
 def save_discovery(row_dict, is_known=False):
@@ -117,28 +117,23 @@ def scan_jwst_ir_tap():
   ra = base_ra + random.uniform(-0.25, 0.25)
   dec = base_dec + random.uniform(-0.25, 0.25)
 
-  table_name = "catwise_2020"
-  adql = f"""
-    SELECT TOP 60
-        source_id AS objID, ra AS RA_ICRS, dec AS DE_ICRS,
-        w1mpro AS W1mproPM, w2mpro AS W2mproPM
-    FROM {table_name}
-    WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra}, {dec}, 0.15))
-      AND w1mpro IS NOT NULL AND w2mpro IS NOT NULL
-      AND (w1mpro - w2mpro) > 1.35
-    """
+  adql = (
+      "SELECT TOP 60 source_id AS objID, ra AS RA_ICRS, dec AS DE_ICRS, "
+      "w1mpro AS W1mproPM, w2mpro AS W2mproPM FROM catwise_2020 "
+      f"WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra}, {dec}, 0.15)) "
+      "AND w1mpro IS NOT NULL AND w2mpro IS NOT NULL AND (w1mpro - w2mpro) > 1.35"
+  )
 
   print(f"  -> Skenujem IR/JWST pole {field_name} ({ra:.3f}, {dec:.3f})...")
   try:
-
-    r = requests.post(
-        VIZIER_TAP_URL,
-        data={"request": "doQuery", "lang": "adql", "format": "csv", "query": adql},
+    r = requests.get(
+        IRSA_TAP_URL,
+        params={"QUERY": adql, "FORMAT": "CSV"},
         timeout=25,
     )
     text = r.text.strip()
     if r.status_code != 200 or not text or text.lstrip().startswith("<"):
-      print(f"     [TAP odpoved {r.status_code}, pokracujem]")
+      print(f"     [TAP status {r.status_code}, pokracujem]")
       return
 
     df = pd.read_csv(StringIO(text), comment="#")
