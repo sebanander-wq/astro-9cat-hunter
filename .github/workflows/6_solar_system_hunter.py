@@ -218,12 +218,9 @@ def scan_gaia_sso_orbits():
       if not denom or oid in SEEN_IDS:
         continue
 
-      safe_denom = denom.replace("'", "''")
-      q_obs = f"""
-            SELECT TOP 1 ra, dec, g_mag
-            FROM gaiadr3.sso_observation
-            WHERE denomination = '{safe_denom}'
-            """
+           safe_denom = denom.replace("'", "")
+      q_obs = f"SELECT TOP 1 ra, dec, g_mag FROM gaiadr3.sso_observation WHERE denomination = '{safe_denom}'"
+
       obs_df = Gaia.launch_job(q_obs).get_results().to_pandas()
       if len(obs_df) == 0:
         continue
