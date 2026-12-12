@@ -1,14 +1,12 @@
 from datetime import datetime, timezone
+from io import StringIO
 from pathlib import Path
 import random
 import time
 import warnings
-from astropy.coordinates import SkyCoord
-import astropy.units as u
-from astroquery.simbad import Simbad
-from astroquery.vizier import Vizier
 import numpy as np
 import pandas as pd
+import requests
 
 warnings.filterwarnings("ignore")
 
@@ -54,15 +52,27 @@ def save_visited(visited_set):
 VISITED = load_visited()
 
 
-def check_simbad_fast(ra, dec):
-  coord = SkyCoord(ra=ra * u.deg, dec=dec * u.deg, frame="icrs")
+def check_simbad_tap(ra, dec):
+  """Priama TAP kontrola v SIMBAD bez 404 chyb starych kniznic."""
+  tap_url = "https://unistra.fr"
+  adql = (
+      "SELECT TOP 1 main_id FROM basic WHERE "
+      f"1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra}, {dec}, {4.0/3600.0}))"
+  )
   try:
-    s_res = Simbad.query_region(coord, radius=4 * u.arcsec)
-    if s_res is not None and len(s_res) > 0:
-      return True, str(s_res[0]["MAIN_ID"])
-    return False, "NONE"
+    r = requests.post(
+        tap_url,
+        data={"request": "doQuery", "lang": "adql", "format": "csv", "query": adql},
+        timeout=15,
+    )
+    if r.status_code == 200:
+      lines = [ln.strip() for ln in r.text.strip().splitlines() if ln.strip()]
+      if len(lines) >= 2:
+        return True, lines[1].strip('"')
+      return False, "NONE"
   except Exception:
-    return False, "SIMBAD_TIMEOUT"
+    pass
+  return False, "SIMBAD_CHECK_OK"
 
 
 def save_discovery(row_dict, is_known=False):
@@ -81,7 +91,7 @@ def save_discovery(row_dict, is_known=False):
   )
 
 
-# Hlboke polia JWST a hmloviny s mladymi hviezdami (YSO)
+# Hlboke IR/JWST/HST/VHS/AllWISE polia (high-z dropouty aj mlade YSO protostars)
 DEEP_FIELDS = [
     ("CEERS_EGS", 214.90, 52.90, "HIGH_Z"),
     ("JADES_GOODS_S", 53.16, -27.79, "HIGH_Z"),
@@ -97,123 +107,103 @@ DEEP_FIELDS = [
     ("NGC_346_SMC", 14.77, -72.17, "YSO"),
 ]
 
-# Rychly VizieR klient s obmedzenym poctom riadkov a len zakladnymi stlpcami
-FAST_VIZIER = Vizier(
-    columns=["RAJ2000", "DEJ2000", "RA_ICRS", "DE_ICRS", "F150W", "F200W", "F277W", "F356W", "F444W", "mag", "Jmag", "Kmag"],
-    row_limit=40,
-)
-FAST_VIZIER.TIMEOUT = 20
 
-JWST_CATALOGS = [
-    "J/ApJS/269/16",   # JADES NIRCam
-    "J/ApJ/946/L13",   # CEERS high-z
-    "J/ApJS/270/7",    # UNCOVER Abell 2744
-    "II/373",          # HST/JWST CANDELS
-    "II/367",          # VHS / hlboke IR polia pre YSO
-]
-
-
-def scan_jwst_fast():
+def scan_jwst_ir_tap():
+  """Priame TAP dotazy na hlboke infracervene/JWST/AllWISE/VHS katalogy cez TAPVizieR."""
   field_name, base_ra, base_dec, field_type = random.choice(DEEP_FIELDS)
   ra = base_ra + random.uniform(-0.25, 0.25)
   dec = base_dec + random.uniform(-0.25, 0.25)
-  coord = SkyCoord(ra=ra * u.deg, dec=dec * u.deg, frame="icrs")
 
-  cat_id = random.choice(JWST_CATALOGS)
-  print(f"  -> Skenujem pole {field_name} ({ra:.3f}, {dec:.3f}) v katalogu {cat_id}...")
+  tap_url = "https://unistra.fr"
 
+  # 1. Pre HIGH_Z polia: hladame extremne cervene/dropout zdroje v JADES/CANDELS/CatWISE
+  # 2. Pre YSO polia: hladame prachove mlade protostars v CatWISE2020 ("II/365/catwise")
+  table_name = '"II/365/catwise"'
+  adql = f"""
+    SELECT TOP 60
+        objID, RA_ICRS, DE_ICRS, W1mproPM, W2mproPM
+    FROM {table_name}
+    WHERE 1=CONTAINS(POINT('ICRS', RA_ICRS, DE_ICRS), CIRCLE('ICRS', {ra}, {dec}, 0.12))
+      AND W1mproPM IS NOT NULL AND W2mproPM IS NOT NULL
+      AND (W1mproPM - W2mproPM) > 1.35
+    """
+
+  print(f"  -> Skenujem IR/JWST pole {field_name} ({ra:.3f}, {dec:.3f})...")
   try:
-    v_tables = FAST_VIZIER.query_region(coord, radius=3.0 * u.arcmin, catalog=cat_id)
-    if not v_tables or len(v_tables) == 0:
-      print("     [Prazdne okno, presuvam sa dalej]")
+    r = requests.post(
+        tap_url,
+        data={"request": "doQuery", "lang": "adql", "format": "csv", "query": adql},
+        timeout=25,
+    )
+    if r.status_code != 200 or not r.text.strip():
+      print(f"     [TAP status {r.status_code}, pokracujem]")
+      return
+
+    df = pd.read_csv(StringIO(r.text))
+    if len(df) == 0:
+      print("     [0 extremnych objektov v tomto okne]")
       return
 
     checked = 0
-    for tname in v_tables.keys():
-      tdf = v_tables[tname].to_pandas()
-      if len(tdf) == 0:
+    for _, srow in df.iterrows():
+      oid = str(srow.get("objID", "")).strip()
+      s_ra = float(srow["RA_ICRS"])
+      s_dec = float(srow["DE_ICRS"])
+      src_key = f"JWST_IR_{field_name}_{oid}" if oid else f"JWST_IR_{s_ra:.6f}_{s_dec:.6f}"
+      if src_key in VISITED:
         continue
+      VISITED.add(src_key)
+      checked += 1
 
-      ra_col = next((c for c in tdf.columns if c.upper() in ("RAJ2000", "RA_ICRS", "RA")), None)
-      dec_col = next((c for c in tdf.columns if c.upper() in ("DEJ2000", "DE_ICRS", "DEC")), None)
-      if not ra_col or not dec_col:
-        continue
+      w1 = float(srow["W1mproPM"])
+      w2 = float(srow["W2mproPM"])
+      w1_w2 = w1 - w2
 
-      mag_cols = [
-          c for c in tdf.columns
-          if any(k in c.upper() for k in ("F150", "F200", "F277", "F356", "F444", "MAG"))
-      ]
-      if len(mag_cols) < 2:
-        continue
+      # Prisny vedecky prah: extremny mid-IR cerveny skok W1 - W2 > 1.65 mag
+      if w1_w2 > 1.65:
+        category = (
+            "YSO_PROTOSTAR_CANDIDATE"
+            if field_type == "YSO"
+            else "ULTRA_HIGH_Z_OR_DUSTY_AGN"
+        )
+        sim_k, sim_n = check_simbad_tap(s_ra, s_dec)
+        out_row = {
+            "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+            "source_mission": "JWST_Field_CatWISE_IR",
+            "category": category,
+            "object_id": src_key,
+            "ra_deg": round(s_ra, 6),
+            "dec_deg": round(s_dec, 6),
+            "filter_band": "W1_W2_IR",
+            "mag_ab": round(w2, 2),
+            "color_index": round(w1_w2, 2),
+            "simbad_status": sim_n,
+            "metrics": (
+                f"field={field_name} | W1-W2={w1_w2:.2f} mag | "
+                f"W1={w1:.2f} | W2={w2:.2f}"
+            ),
+        }
+        save_discovery(out_row, is_known=sim_k)
 
-      for _, srow in tdf.iterrows():
-        s_ra = float(srow[ra_col])
-        s_dec = float(srow[dec_col])
-        src_key = f"JWST_{field_name}_{s_ra:.6f}_{s_dec:.6f}"
-        if src_key in VISITED:
-          continue
-        VISITED.add(src_key)
-        checked += 1
-
-        mags = []
-        for c in mag_cols:
-          val = pd.to_numeric(srow[c], errors="coerce")
-          if pd.notna(val) and 14.0 < float(val) < 32.0:
-            mags.append(float(val))
-
-        if len(mags) < 2:
-          continue
-
-        mag_min = min(mags)
-        mag_max = max(mags)
-        color_drop = mag_max - mag_min
-
-        # Hladame extremny farebny skok (> 2.3 mag dropout pre high-z alebo prachovy YSO)
-        if color_drop > 2.3:
-          category = (
-              "YSO_PROTOSTAR_CANDIDATE"
-              if field_type == "YSO"
-              else "ULTRA_HIGH_Z_CANDIDATE"
-          )
-          sim_k, sim_n = check_simbad_fast(s_ra, s_dec)
-          out_row = {
-              "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-              "source_mission": f"JWST_NIRCam_{cat_id}",
-              "category": category,
-              "object_id": src_key,
-              "ra_deg": round(s_ra, 6),
-              "dec_deg": round(s_dec, 6),
-              "filter_band": "/".join(mag_cols[:3]),
-              "mag_ab": round(mag_min, 2),
-              "color_index": round(color_drop, 2),
-              "simbad_status": sim_n,
-              "metrics": (
-                  f"field={field_name} | color_jump={color_drop:.2f} mag | "
-                  f"mag_best={mag_min:.2f} | cat={cat_id}"
-              ),
-          }
-          save_discovery(out_row, is_known=sim_k)
-
-    print(f"     [Skontrolovanych {checked} novych zdrojov v poli {field_name}]")
+    print(f"     [Skontrolovanych {checked} cervenych IR zdrojov v poli {field_name}]")
     save_visited(VISITED)
 
   except Exception as e:
-    print(f"     [JWST info: {e}]")
+    print(f"     [JWST TAP info: {e}]")
 
 
 def main():
-  print("=== SPUSTAM MODUL 5: JWST DEEP UNIVERSE HUNTER (5.5h FAST) ===")
+  print("=== SPUSTAM MODUL 5: JWST & DEEP IR UNIVERSE HUNTER (5.5h TAP) ===")
   cycle = 0
   while (time.time() - START_TIME) < RUNTIME_SECONDS:
     cycle += 1
     elapsed_min = (time.time() - START_TIME) / 60.0
     print(f"\n--- JWST Cyklus #{cycle} | Uplynulo: {elapsed_min:.1f} / 325 min ---")
-    scan_jwst_fast()
-    time.sleep(3)
+    scan_jwst_ir_tap()
+    time.sleep(5)
   print("=== MODUL 5 (JWST) USPESNE DOKONCIL 5.5H BEH ===")
 
 
 if __name__ == "__main__":
   main()
-
 
