@@ -24,7 +24,7 @@ TMP_DIR.mkdir(parents=True, exist_ok=True)
 
 V_JWST = TMP_DIR / "visited_jwst.txt"
 
-VIZIER_TAP_URL = "https://" + "tapvizier.cds.unistra.fr" + "/TAPVizieR/tap/sync"                         
+VIZIER_TAP_URL = "https://" + "irsa.ipac.caltech.edu" + "/TAP/sync"                     
 SIMBAD_TAP_URL = "https://" + "simbad.cds.unistra.fr" + "/simbad/sim-tap/sync"
 
 COLUMNS = [
@@ -117,18 +117,20 @@ def scan_jwst_ir_tap():
   ra = base_ra + random.uniform(-0.25, 0.25)
   dec = base_dec + random.uniform(-0.25, 0.25)
 
-  table_name = '"II/365/catwise"'
+  table_name = "catwise_2020"
   adql = f"""
     SELECT TOP 60
-        objID, RA_ICRS, DE_ICRS, W1mproPM, W2mproPM
+        source_id AS objID, ra AS RA_ICRS, dec AS DE_ICRS,
+        w1mpro AS W1mproPM, w2mpro AS W2mproPM
     FROM {table_name}
-    WHERE 1=CONTAINS(POINT('ICRS', RA_ICRS, DE_ICRS), CIRCLE('ICRS', {ra}, {dec}, 0.15))
-      AND W1mproPM IS NOT NULL AND W2mproPM IS NOT NULL
-      AND (W1mproPM - W2mproPM) > 1.35
+    WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra}, {dec}, 0.15))
+      AND w1mpro IS NOT NULL AND w2mpro IS NOT NULL
+      AND (w1mpro - w2mpro) > 1.35
     """
 
   print(f"  -> Skenujem IR/JWST pole {field_name} ({ra:.3f}, {dec:.3f})...")
   try:
+
     r = requests.post(
         VIZIER_TAP_URL,
         data={"request": "doQuery", "lang": "adql", "format": "csv", "query": adql},
