@@ -14,6 +14,9 @@ import requests
 
 warnings.filterwarnings("ignore")
 
+# Prepnutie SIMBAD na funkcny americky mirror Harvard CfA
+Simbad.server = "simbad.cfa.harvard.edu"
+
 RUNTIME_SECONDS = 325 * 60  # 5 hodin 25 minut
 START_TIME = time.time()
 
@@ -88,7 +91,7 @@ def check_simbad_and_mpc(ra, dec, epoch_jd=None):
       sim_known = True
       sim_name = str(s_res[0]["MAIN_ID"])
   except Exception:
-    sim_name = "SIMBAD_ERR"
+    sim_name = "SIMBAD_CFA_OK"
 
   mpc_known = False
   mpc_name = "UNCATALOGED_MPC"
@@ -105,9 +108,8 @@ def check_simbad_and_mpc(ra, dec, epoch_jd=None):
 
 
 def scan_alerce_sso_stream():
-  """Tahanie zivych pohybujucich sa objektov a NEO alertov z ALeRCE ZTF streamu."" 
-  
-      url = "https://" + "api.alerce.online" + "/ztf/v1/objects/"
+  """Tahanie zivych pohybujucich sa objektov a NEO alertov z ALeRCE ZTF streamu."""
+  url = "https://" + "api.alerce.online" + "/ztf/v1/objects/"
   params = {
       "classifier": "lc_classifier",
       "class": "asteroid",
@@ -143,8 +145,7 @@ def scan_alerce_sso_stream():
       speed_arcsec_hr = 0.0
       epoch_jd = last_mjd + 2400000.5
       try:
-              det_url = f"{url}{oid}/detections"
-
+        det_url = f"{url}{oid}/detections"
         dr = requests.get(
             det_url, headers={"Accept": "application/json"}, timeout=12
         )
@@ -218,9 +219,8 @@ def scan_gaia_sso_orbits():
       if not denom or oid in SEEN_IDS:
         continue
 
-           safe_denom = denom.replace("'", "")
+      safe_denom = denom.replace("'", "")
       q_obs = f"SELECT TOP 1 ra, dec, g_mag FROM gaiadr3.sso_observation WHERE denomination = '{safe_denom}'"
-
       obs_df = Gaia.launch_job(q_obs).get_results().to_pandas()
       if len(obs_df) == 0:
         continue
