@@ -53,7 +53,7 @@ VISITED = load_visited()
 
 
 def check_simbad_tap(ra, dec):
-  """Priama TAP kontrola v SIMBAD bez 404 chyb starych kniznic."""
+  """Priama TAP kontrola v SIMBAD cez oficialny sync endpoint."""
   tap_url = "https://unistra.fr"
   adql = (
       "SELECT TOP 1 main_id FROM basic WHERE "
@@ -65,8 +65,12 @@ def check_simbad_tap(ra, dec):
         data={"request": "doQuery", "lang": "adql", "format": "csv", "query": adql},
         timeout=15,
     )
-    if r.status_code == 200:
-      lines = [ln.strip() for ln in r.text.strip().splitlines() if ln.strip()]
+    if r.status_code == 200 and not r.text.lstrip().startswith("<"):
+      lines = [
+          ln.strip()
+          for ln in r.text.strip().splitlines()
+          if ln.strip() and not ln.startswith("#")
+      ]
       if len(lines) >= 2:
         return True, lines[1].strip('"')
       return False, "NONE"
@@ -91,7 +95,6 @@ def save_discovery(row_dict, is_known=False):
   )
 
 
-# Hlboke IR/JWST/HST/VHS/AllWISE polia (high-z dropouty aj mlade YSO protostars)
 DEEP_FIELDS = [
     ("CEERS_EGS", 214.90, 52.90, "HIGH_Z"),
     ("JADES_GOODS_S", 53.16, -27.79, "HIGH_Z"),
@@ -109,15 +112,12 @@ DEEP_FIELDS = [
 
 
 def scan_jwst_ir_tap():
-  """Priame TAP dotazy na hlboke infracervene/JWST/AllWISE/VHS katalogy cez TAPVizieR."""
+  """Priame TAP dotazy na hlboke infracervene/JWST/CatWISE katalogy cez TAPVizieR."""
   field_name, base_ra, base_dec, field_type = random.choice(DEEP_FIELDS)
   ra = base_ra + random.uniform(-0.25, 0.25)
   dec = base_dec + random.uniform(-0.25, 0.25)
 
   tap_url = "https://unistra.fr"
-
-  # 1. Pre HIGH_Z polia: hladame extremne cervene/dropout zdroje v JADES/CANDELS/CatWISE
-  # 2. Pre YSO polia: hladame prachove mlade protostars v CatWISE2020 ("II/365/catwise")
   table_name = '"II/365/catwise"'
   adql = f"""
     SELECT TOP 60
@@ -135,12 +135,13 @@ def scan_jwst_ir_tap():
         data={"request": "doQuery", "lang": "adql", "format": "csv", "query": adql},
         timeout=25,
     )
-    if r.status_code != 200 or not r.text.strip():
+    text = r.text.strip()
+    if r.status_code != 200 or not text or text.lstrip().startswith("<"):
       print(f"     [TAP status {r.status_code}, pokracujem]")
       return
 
-    df = pd.read_csv(StringIO(r.text))
-    if len(df) == 0:
+    df = pd.read_csv(StringIO(text), comment="#")
+    if len(df) == 0 or "RA_ICRS" not in df.columns:
       print("     [0 extremnych objektov v tomto okne]")
       return
 
@@ -159,7 +160,6 @@ def scan_jwst_ir_tap():
       w2 = float(srow["W2mproPM"])
       w1_w2 = w1 - w2
 
-      # Prisny vedecky prah: extremny mid-IR cerveny skok W1 - W2 > 1.65 mag
       if w1_w2 > 1.65:
         category = (
             "YSO_PROTOSTAR_CANDIDATE"
@@ -206,4 +206,3 @@ def main():
 
 if __name__ == "__main__":
   main()
-
