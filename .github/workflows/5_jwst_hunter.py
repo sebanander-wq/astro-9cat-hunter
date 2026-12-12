@@ -24,8 +24,8 @@ TMP_DIR.mkdir(parents=True, exist_ok=True)
 
 V_JWST = TMP_DIR / "visited_jwst.txt"
 
-VIZIER_TAP_URL = "https://unistra.fr" + "/TAPVizieR/tap/sync"
-SIMBAD_TAP_URL = "https://unistra.fr" + "/simbad/sim-tap/sync"
+VIZIER_TAP_URL = "https://" + "tapvizier.cds.unistra.fr" + "/TAPVizieR/tap/sync"                         
+SIMBAD_TAP_URL = "https://" + "simbad.cds.unistra.fr" + "/simbad/sim-tap/sync"
 
 COLUMNS = [
     "timestamp_utc",
