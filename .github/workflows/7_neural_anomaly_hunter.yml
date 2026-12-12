@@ -1,0 +1,49 @@
+name: 7 - Deep Neural Ranker & Zenodo/AMAVET Visualizer
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '55 */6 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: neural-ranker-group
+  cancel-in-progress: false
+
+jobs:
+  neural-rank-and-plot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install AI & Visualization dependencies
+        run: |
+          pip install --upgrade pip
+          pip install numpy pandas scikit-learn matplotlib astropy requests
+
+      - name: Run Live Verification, Neural Ranker & Zenodo/AMAVET Plots
+        run: |
+          python -u .github/workflows/7_neural_anomaly_hunter.py
+
+      - name: Save Verified Master Catalog & Publication Plots
+        if: always()
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "Neural Ranker Bot"
+          git add OBJEVY/
+          git stash push -m "temp-neural" || true
+          git pull --rebase origin main || true
+          git stash pop || true
+          git add OBJEVY/
+          git diff --staged --quiet || git commit -m "Neural Ranker: realne overeny MASTER_NO_SIMBAD katalog a 300 DPI grafy"
+          git push
