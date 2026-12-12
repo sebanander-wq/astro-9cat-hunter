@@ -1,533 +1,245 @@
 from datetime import datetime, timezone
-
+import os
 from pathlib import Path
-
 import random
-
 import time
-
 import warnings
-
 from astropy.coordinates import SkyCoord
-
-from astropy.table import Table
-
 import astropy.units as u
-
 from astroquery.mast import Observations
-
+from astroquery.simbad import Simbad
 from astroquery.vizier import Vizier
-
 import numpy as np
-
 import pandas as pd
-
-import requests
-
 
 warnings.filterwarnings("ignore")
 
+RUNTIME_SECONDS = 325 * 60  # 5 hodin 25 minut
+START_TIME = time.time()
 
-OUT = Path("OBJEVY")
+BASE_DIR = Path("OBJEVY")
+NO_SIMBAD_DIR = BASE_DIR / "NO_SIMBAD"
+KNOWN_DIR = BASE_DIR / "KNOWN"
+TMP_DIR = Path("jwst_tmp")
 
-(OUT / "NO_SIMBAD").mkdir(parents=True, exist_ok=True)
+NO_SIMBAD_DIR.mkdir(parents=True, exist_ok=True)
+KNOWN_DIR.mkdir(parents=True, exist_ok=True)
+TMP_DIR.mkdir(parents=True, exist_ok=True)
 
-(OUT / "SIMBAD_MATCH").mkdir(parents=True, exist_ok=True)
+V_JWST = TMP_DIR / "visited_jwst.txt"
 
-V_JWST = OUT / "visited_jwst_obs.txt"
-
-
-visited = (
-
-    set(V_JWST.read_text(encoding="utf-8").splitlines())
-
-    if V_JWST.exists()
-
-    else set()
-
-)
-
-S = requests.Session()
-
-S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-JWST-HighZ/4.4"})
-
-
-SIMBAD_ENDPOINTS = [
-
-    "https://unistra.fr",
-
-    "https://unistra.fr",
-
+COLUMNS = [
+    "timestamp_utc",
+    "source_mission",
+    "category",
+    "object_id",
+    "ra_deg",
+    "dec_deg",
+    "filter_band",
+    "mag_ab",
+    "color_index",
+    "simbad_status",
+    "metrics",
 ]
 
-SKIP_TARGETS = (
 
-    "GD71",
-
-    "GD153",
-
-    "G191B2B",
-
-    "TITAN",
-
-    "JUPITER",
-
-    "SATURN",
-
-    "URANUS",
-
-    "NEPTUNE",
-
-    "MARS",
-
-    "SUB160",
-
-    "SUB64",
-
-    "DARK",
-
-    "FLAT",
-
-)
-
-DEEP_FIELDS = (
-
-    "JADES",
-
-    "GOODS",
-
-    "CEERS",
-
-    "EGS",
-
-    "UNCOVER",
-
-    "ABELL",
-
-    "GLASS",
-
-    "PRIMER",
-
-    "UDS",
-
-    "COSMOS",
-
-    "SMACS",
-
-    "MACS",
-
-    "NGDEEP",
-
-    "CANUCS",
-
-    "PEARLS",
-
-    "NEP",
-
-)
-
-STATS = {
-
-    "catalogs": 0,
-
-    "early_universe": 0,
-
-    "simbad_match": 0,
-
-}
-
-
-
-def check_simbad_ned_hst(ra, dec, rad_arcsec=3.5):
-
-  deg_r = rad_arcsec / 3600.0
-
-  q = (
-
-      "SELECT TOP 2 main_id, otype FROM basic WHERE"
-
-      f" CONTAINS(POINT('ICRS',ra,dec),CIRCLE('ICRS',{ra:.6f},{dec:.6f},{deg_r:.6f}))=1"
-
-  )
-
-  sim_ok = False
-
-  try:
-
-    r = S.post(
-
-        "https://unistra.fr",
-
-        data={
-
-            "request": "doQuery",
-
-            "lang": "adql",
-
-            "format": "csv",
-
-            "query": q,
-
-        },
-
-        timeout=10,
-
-    )
-
-    if r.status_code == 200 and "main_id" in r.text:
-
-      sim_ok = True
-
-      lines = [l.strip() for l in r.text.strip().splitlines() if l.strip()]
-
-      if len(lines) > 1:
-
-        return "SIMBAD_MATCH", lines[1].replace('"', ""), False
-
-  except Exception:
-
-    pass
-
-
-  if not sim_ok:
-
-    return "SKIP", "SIMBAD_TIMEOUT", False
-
-
-  hst_dropout = True
-
-  try:
-
-    vz = Vizier(row_limit=2)
-
-    vz.TIMEOUT = 8
-
-    vres = vz.query_region(
-
-        SkyCoord(ra=ra * u.deg, dec=dec * u.deg),
-
-        radius=rad_arcsec * u.arcsec,
-
-        catalog=[
-
-            "VII/258",
-
-            "II/371",
-
-            "B/hst/hstlog",
-
-            "II/349/ps1",
-
-            "II/359/vhs_dr4",
-
-        ],
-
-    )
-
-    if vres is not None and len(vres) > 0:
-
-      keys = list(vres.keys())
-
-      if any("VII/258" in k or "II/371" in k for k in keys):
-
-        return "SIMBAD_MATCH", "NED_OR_CAT_KNOWN", False
-
-      hst_dropout = False
-
-  except Exception:
-
-    pass
-
-
-  return "NO_SIMBAD", "100%_NEW_JWST_EARLY_UNIVERSE", hst_dropout
-
-
-
-def save_jwst(row):
-
-  df = pd.DataFrame([row])
-
-  grp, kat = row["match_group"], row["category"]
-
-  all_file = OUT / f"JWST_{grp}_ALL.csv"
-
-  cat_file = OUT / grp / f"JWST_{grp}_{kat}.csv"
-
-  df.to_csv(all_file, mode="a", header=not all_file.exists(), index=False)
-
-  df.to_csv(cat_file, mode="a", header=not cat_file.exists(), index=False)
-
-
-  if grp == "NO_SIMBAD":
-
-    STATS["early_universe"] += 1
-
-    print(
-
-        f" [JWST NO_SIMBAD | {kat:<16}] {row['obj_id']:<26} | RA={row['ra']}"
-
-        f" DEC={row['dec']} | {row['metrics']}",
-
-        flush=True,
-
-    )
-
-  else:
-
-    STATS["simbad_match"] += 1
-
-
-
-print(
-
-    "=== LOVEC NAJSTARSICH GALAXII JWST (5.5H | LEN EARLY_UNIVERSE z>10"
-
-    " DROPOUT) ===",
-
-    flush=True,
-
-)
-
-t0 = time.time()
-
-t_end = t0 + 5.5 * 3600.0
-
-rng = random.Random(int(time.time()))
-
-
-try:
-
-  obs = Observations.query_criteria(
-
-      obs_collection="JWST",
-
-      instrument_name="NIRCAM/IMAGE",
-
-      calib_level=3,
-
-      dataRights="PUBLIC",
-
-  )
-
-  deep_idxs = []
-
-  for idx in range(len(obs)):
-
-    tname = str(obs[idx]["target_name"]).upper()
-
-    filt = str(obs[idx]["filters"]).upper()
-
-    texp = float(obs[idx]["t_exptime"] or 0.0)
-
-    if any(s in tname for s in SKIP_TARGETS):
-
-      continue
-
-    is_lw = any(w in filt for w in ("F200W", "F277W", "F356W", "F444W"))
-
-    if is_lw and (any(d in tname for d in DEEP_FIELDS) or texp >= 1500.0):
-
-      deep_idxs.append(idx)
-
-  print(
-
-      f"Najdenych NIRCam LW hlbokych poli (F200W-F444W): {len(deep_idxs):,}",
-
-      flush=True,
-
-  )
-
-except Exception as e:
-
-  print(f"Chyba MAST dopytu: {e}", flush=True)
-
-  obs, deep_idxs = [], []
-
-
-cat_products = []
-
-if len(deep_idxs) > 0:
-
-  rng.shuffle(deep_idxs)
-
-  for start in range(0, min(len(deep_idxs), 600), 50):
-
-    batch = obs[deep_idxs[start : start + 50]]
-
-    try:
-
-      prods = Observations.get_product_list(batch)
-
-      for p in prods:
-
-        fn = str(p["productFilename"])
-
-        if fn.endswith("_cat.ecsv") or fn.endswith("_cat.fits"):
-
-          cat_products.append(p)
-
-      if len(cat_products) >= 80:
-
-        break
-
-    except Exception:
-
-      continue
-
-  print(
-
-      f"Pripravenych stiahnutelnych JWST zdrojovych katalogov: {len(cat_products)}",
-
-      flush=True,
-
-  )
-
-
-while time.time() < t_end and len(cat_products) > 0:
-
-  prod = rng.choice(cat_products)
-
-  fn = str(prod["productFilename"]).strip()
-
-  obs_id = str(prod["obs_id"]).strip()
-
-
-  if not fn or fn in visited:
-
-    continue
-
-  visited.add(fn)
-
-  with open(V_JWST, "a", encoding="utf-8") as f:
-
-    f.write(fn + "\n")
-
-
-  try:
-
-    manifest = Observations.download_products(
-
-        Table(rows=[prod], names=prod.colnames),
-
-        download_dir="jwst_tmp",
-
-        verbose=False,
-
-    )
-
-    if manifest is None or len(manifest) == 0:
-
-      continue
-
-
-    fpath = str(manifest["Local Path"][0])
-
-    STATS["catalogs"] += 1
-
-    tbl = (
-
-        Table.read(fpath, format="ascii.ecsv")
-
-        if fpath.endswith(".ecsv")
-
-        else Table.read(fpath)
-
-    )
-
-    cols = {c.lower(): c for c in tbl.colnames}
-
-    ra_col = cols.get("sky_centroid.ra") or cols.get("ra")
-
-    dec_col = cols.get("sky_centroid.dec") or cols.get("dec")
-
-    if not ra_col or not dec_col or len(tbl) == 0:
-
-      continue
-
-
-    sample_idxs = rng.sample(range(len(tbl)), min(40, len(tbl)))
-
-
-    for si in sample_idxs:
-
-      if time.time() >= t_end:
-
-        break
-
-      ra = float(tbl[ra_col][si])
-
-      dec = float(tbl[dec_col][si])
-
-      if not np.isfinite(ra) or not np.isfinite(dec):
-
-        continue
-
-
-      gal_b = abs(SkyCoord(ra=ra * u.deg, dec=dec * u.deg).galactic.b.deg)
-
-      if gal_b <= 20.0:
-
-        continue
-
-
-      grp, det, hst_drop = check_simbad_ned_hst(ra, dec, rad_arcsec=3.5)
-
-
-      if hst_drop and grp in ("NO_SIMBAD", "SIMBAD_MATCH"):
-
-        save_jwst({
-
-            "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-
-            "source": "GITHUB_JWST_MAST",
-
-            "category": "EARLY_UNIVERSE",
-
-            "obj_id": f"JWST-{fn[:16]}-{si}",
-
-            "ra": round(ra, 6),
-
-            "dec": round(dec, 6),
-
-            "visible_sk": dec > -15.0,
-
-            "metrics": (
-
-                f"File={fn}|Obs={obs_id}|GalB={gal_b:.1f}deg|HSTdrop=True"
-
-            ),
-
-            "match_group": grp,
-
-            "simbad_detail": det,
-
-        })
-
-      time.sleep(0.15)
-
-
-  except Exception:
-
-    pass
-
-
-  mins = int((time.time() - t0) // 60)
-
-  print(
-
-      f"[JWST {mins:>3}m] Katalogov: {STATS['catalogs']} | EARLY_UNIVERSE (z>10"
-
-      f" dropout): {STATS['early_universe']} | SIMBAD_MATCH:"
-
-      f" {STATS['simbad_match']}",
-
-      flush=True,
-
-  )
-
-
-print("=== 5.5H BLOK JWST EARLY_UNIVERSE DOKONCENY - UKLADAM OBJEVY ===", flush=True)
-
+def load_visited():
+  if V_JWST.exists():
+    return set(V_JWST.read_text(encoding="utf-8").splitlines())
+  return set()
+
+
+def save_visited(visited_set):
+  V_JWST.write_text("\n".join(sorted(visited_set)), encoding="utf-8")
+
+
+VISITED = load_visited()
+
+
+def check_simbad_and_vizier(ra, dec):
+  coord = SkyCoord(ra=ra * u.deg, dec=dec * u.deg, frame="icrs")
+  sim_known = False
+  sim_name = "NONE"
+  try:
+    s_res = Simbad.query_region(coord, radius=5 * u.arcsec)
+    if s_res is not None and len(s_res) > 0:
+      sim_known = True
+      sim_name = str(s_res[0]["MAIN_ID"])
+  except Exception:
+    sim_name = "SIMBAD_TIMEOUT"
+
+  if not sim_known:
+    try:
+      v_res = Vizier(row_limit=1).query_region(coord, radius=3 * u.arcsec)
+      if v_res and len(v_res) > 0:
+        sim_known = True
+        sim_name = f"VIZIER_{v_res.keys()[0]}"
+    except Exception:
+      pass
+
+  return sim_known, sim_name
+
+
+def save_discovery(row_dict, is_known=False):
+  cat = row_dict["category"]
+  target_dir = KNOWN_DIR if is_known else NO_SIMBAD_DIR
+  filepath = target_dir / f"JWST_{cat}.csv"
+
+  df_new = pd.DataFrame([row_dict], columns=COLUMNS)
+  write_header = not filepath.exists()
+  df_new.to_csv(filepath, mode="a", header=write_header, index=False)
+
+  tag = "KNOWN" if is_known else "NO_SIMBAD_NEW"
+  print(
+      f"[OBJAV | {tag}] {cat} | {row_dict['object_id']} | "
+      f"RA={row_dict['ra_deg']:.6f}, DEC={row_dict['dec_deg']:.6f} | {row_dict['metrics']}"
+  )
+
+
+# Zname hlboke polia JWST (CEERS, JADES, COSMOS-Web, GLASS, SMACS, PEARLS, UNCOVER)
+DEEP_FIELDS = [
+    ("CEERS_EGS", 214.90, 52.90),
+    ("JADES_GOODS_S", 53.16, -27.79),
+    ("JADES_GOODS_N", 189.20, 62.24),
+    ("COSMOS_WEB", 150.12, 2.21),
+    ("GLASS_A2744", 3.58, -30.40),
+    ("SMACS_0723", 110.83, -73.45),
+    ("EL_GORDO", 15.72, -49.26),
+    ("MACS_0416", 64.04, -24.07),
+    ("CARINA_NEBULA", 160.98, -59.58),
+    ("ORION_BAR", 83.83, -5.42),
+    ("TARANTULA_30DOR", 84.68, -69.10),
+    ("SOUTHERN_RING", 151.76, -40.44),
+]
+
+
+def scan_jwst_catalogs():
+  field_name, base_ra, base_dec = random.choice(DEEP_FIELDS)
+  ra = base_ra + random.uniform(-0.35, 0.35)
+  dec = base_dec + random.uniform(-0.35, 0.35)
+  coord = SkyCoord(ra=ra * u.deg, dec=dec * u.deg, frame="icrs")
+
+  try:
+    obs = Observations.query_region(coord, radius=0.08 * u.deg)
+    if obs is None or len(obs) == 0:
+      return
+
+    jwst_obs = obs[obs["obs_collection"] == "JWST"]
+    if len(jwst_obs) == 0:
+      return
+
+    df_obs = jwst_obs.to_pandas()
+    df_obs = df_obs.sample(min(len(df_obs), 25))
+
+    for _, row in df_obs.iterrows():
+      obs_id = str(row.get("obs_id", ""))
+      if not obs_id or obs_id in VISITED:
+        continue
+      VISITED.add(obs_id)
+
+      target_ra = float(row.get("s_ra", ra))
+      target_dec = float(row.get("s_dec", dec))
+      filt = str(row.get("filters", "NIRCam"))
+      inst = str(row.get("instrument_name", "NIRCAM"))
+      t_exp = float(row.get("t_exptime", 0.0) or 0.0)
+
+      # Hladame dlhe expozicie v NIRCam/MIRI (high-z dropouty alebo mlade protostars YSO)
+      if t_exp < 1500.0:
+        continue
+
+      # Pristup cez Hubble Source Catalog / MAST fotometricke zdroje v poli JWST
+      try:
+        cat_tab = Observations.query_criteria(
+            obs_collection="JWST",
+            coordinates=SkyCoord(target_ra * u.deg, target_dec * u.deg),
+            radius=0.015 * u.deg,
+        )
+      except Exception:
+        cat_tab = None
+
+      # Kontrola cez VizieR JWST/CANDELS/JADES fotometricke katalogy v poli
+      v = Vizier(columns=["*"], row_limit=30)
+      v_tables = v.query_region(
+          SkyCoord(target_ra * u.deg, target_dec * u.deg),
+          radius=45 * u.arcsec,
+          catalog=["II/373", "J/ApJS/269/16", "J/ApJ/946/L13"],
+      )
+
+      if not v_tables or len(v_tables) == 0:
+        continue
+
+      for tname in v_tables.keys():
+        tdf = v_tables[tname].to_pandas()
+        if len(tdf) == 0:
+          continue
+
+        ra_col = next((c for c in tdf.columns if c.upper() in ("RAJ2000", "RA_ICRS", "RA")), None)
+        dec_col = next((c for c in tdf.columns if c.upper() in ("DEJ2000", "DE_ICRS", "DEC")), None)
+        if not ra_col or not dec_col:
+          continue
+
+        for idx, srow in tdf.iterrows():
+          s_ra = float(srow[ra_col])
+          s_dec = float(srow[dec_col])
+          src_key = f"JWST_{field_name}_{s_ra:.6f}_{s_dec:.6f}"
+          if src_key in VISITED:
+            continue
+          VISITED.add(src_key)
+
+          # Extrakcia magnitud a farieb (Lyman-break dropout alebo extremne cerveny YSO)
+          mag_cols = [c for c in tdf.columns if "mag" in c.lower() or "f200" in c.lower() or "f444" in c.lower()]
+          mags = [float(srow[c]) for c in mag_cols if pd.notna(srow[c]) and 15.0 < float(srow[c]) < 31.5]
+          if len(mags) < 2:
+            continue
+
+          mag_min = min(mags)
+          mag_max = max(mags)
+          color_drop = mag_max - mag_min
+
+          # Hladame extremny farebny skok (Lyman-break high-z z > 9 alebo silne prachovy YSO)
+          if color_drop > 2.2:
+            is_yso_field = field_name in ("CARINA_NEBULA", "ORION_BAR", "TARANTULA_30DOR")
+            category = "YSO_PROTOSTAR_CANDIDATE" if is_yso_field else "ULTRA_HIGH_Z_CANDIDATE"
+
+            sim_k, sim_n = check_simbad_and_vizier(s_ra, s_dec)
+            out_row = {
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                "source_mission": f"JWST_{inst}",
+                "category": category,
+                "object_id": src_key,
+                "ra_deg": round(s_ra, 6),
+                "dec_deg": round(s_dec, 6),
+                "filter_band": filt,
+                "mag_ab": round(mag_min, 2),
+                "color_index": round(color_drop, 2),
+                "simbad_status": sim_n,
+                "metrics": (
+                    f"field={field_name} | drop_or_red={color_drop:.2f} mag | "
+                    f"mag_best={mag_min:.2f} | exp={t_exp:.0f}s"
+                ),
+            }
+            save_discovery(out_row, is_known=sim_k)
+
+    save_visited(VISITED)
+
+  except Exception as e:
+    print(f"[JWST scan info] {e}")
+
+
+def main():
+  print("=== SPUSTAM MODUL 5: JWST DEEP UNIVERSE HUNTER (5.5h) ===")
+  cycle = 0
+  while (time.time() - START_TIME) < RUNTIME_SECONDS:
+    cycle += 1
+    elapsed_min = (time.time() - START_TIME) / 60.0
+    print(f"\n--- JWST Cyklus #{cycle} | Uplynulo: {elapsed_min:.1f} / 325 min ---")
+    scan_jwst_catalogs()
+    time.sleep(10)
+  print("=== MODUL 5 (JWST) USPESNE DOKONCIL 5.5H BEH ===")
+
+
+if __name__ == "__main__":
+  main()
 
 
 
