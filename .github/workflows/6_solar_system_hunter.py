@@ -110,16 +110,17 @@ def scan_alerce_sso_stream():
   params = {
       "classifier": "lc_classifier",
       "class": "Asteroid",
-      "page": random.randint(1, 25),
+      "page": random.randint(1, 30),
       "page_size": 50,
       "order_by": "lastmjd",
       "order_mode": "DESC",
   }
   try:
     r = requests.get(url, params=params, timeout=25)
-    if r.status_code != 200:
+    if r.status_code != 200 or not r.text.strip():
       return
     items = r.json().get("items", [])
+    checked = 0
     for it in items:
       oid = str(it.get("oid", ""))
       if not oid or oid in SEEN_IDS:
@@ -131,26 +132,28 @@ def scan_alerce_sso_stream():
       last_mjd = float(it.get("lastmjd", 0.0))
       deltajd = max(last_mjd - first_mjd, 1e-4)
       mag = float(it.get("g_r_max", it.get("magpsf", 19.5)) or 19.5)
+      checked += 1
 
-      # Odhad rychlosti z alertov ak su dostupne detekcie
-      det_url = f"https://alerce.online{oid}/detections"
-      dr = requests.get(det_url, timeout=15)
       speed_arcsec_hr = 0.0
       epoch_jd = last_mjd + 2400000.5
-      if dr.status_code == 200:
-        dets = dr.json()
-        if len(dets) >= 2:
-          dets_sorted = sorted(dets, key=lambda x: x.get("mjd", 0))
-          d0, d1 = dets_sorted[0], dets_sorted[-1]
-          dt_hr = max((d1["mjd"] - d0["mjd"]) * 24.0, 0.01)
-          c0 = SkyCoord(d0["ra"] * u.deg, d0["dec"] * u.deg)
-          c1 = SkyCoord(d1["ra"] * u.deg, d1["dec"] * u.deg)
-          dist_arcsec = c0.separation(c1).arcsec
-          speed_arcsec_hr = dist_arcsec / dt_hr
-          epoch_jd = d1["mjd"] + 2400000.5
+      try:
+        det_url = f"https://alerce.online{oid}/detections"
+        dr = requests.get(det_url, timeout=12)
+        if dr.status_code == 200 and dr.text.strip():
+          dets = dr.json()
+          if isinstance(dets, list) and len(dets) >= 2:
+            dets_sorted = sorted(dets, key=lambda x: x.get("mjd", 0))
+            d0, d1 = dets_sorted[0], dets_sorted[-1]
+            dt_hr = max((d1["mjd"] - d0["mjd"]) * 24.0, 0.01)
+            c0 = SkyCoord(d0["ra"] * u.deg, d0["dec"] * u.deg)
+            c1 = SkyCoord(d1["ra"] * u.deg, d1["dec"] * u.deg)
+            dist_arcsec = c0.separation(c1).arcsec
+            speed_arcsec_hr = dist_arcsec / dt_hr
+            epoch_jd = d1["mjd"] + 2400000.5
+      except Exception:
+        pass
 
-      # Hladame rychle NEO alebo nezaradene moving objekty
-      if speed_arcsec_hr > 45.0 or ndet <= 4:
+      if speed_arcsec_hr > 35.0 or ndet <= 4:
         sim_k, sim_n, mpc_k, mpc_n = check_simbad_and_mpc(ra, dec, epoch_jd)
         cat = (
             "UNCATALOGED_NEO_OR_FAST_MOVER"
@@ -176,54 +179,65 @@ def scan_alerce_sso_stream():
             ),
         }
         save_discovery(row, is_known=(sim_k or mpc_k))
+    print(f"  [ALeRCE SSO] Skontrolovanych {checked} novych ZTF objektov.")
   except Exception as e:
-    print(f"[ALeRCE SSO info] {e}")
+    print(f"  [ALeRCE SSO info] {e}")
 
 
 def scan_gaia_sso_orbits():
-  """Hladanie asteroidov a komet s extremnou excentricitou (e > 0.92 alebo hyperbolicke e > 1.0) v Gaia DR3."""
-  offset = random.randint(0, 120000)
+  """Hladanie asteroidov a komet s extremnou excentricitou alebo sklonom v Gaia DR3 (spravne ADQL stlpce)."""
+  offset = random.randint(0, 1500)
   query = f"""
-    SELECT TOP 80
-        s.source_id, s.number_mp, s.denomination,
-        s.ra, s.dec, s.g_mag, s.epoch_utc,
+    SELECT TOP 40
+        o.number_mp, o.denomination,
         o.eccentricity, o.inclination, o.semi_major_axis
-    FROM gaiadr3.sso_source AS s
-    JOIN gaiadr3.sso_orbits AS o ON s.source_id = o.source_id
-    WHERE o.eccentricity > 0.88 OR o.inclination > 45.0
+    FROM gaiadr3.sso_orbits AS o
+    WHERE o.eccentricity > 0.55 OR o.inclination > 35.0
     OFFSET {offset}
     """
   try:
     job = Gaia.launch_job(query)
     df = job.get_results().to_pandas()
+    if len(df) == 0:
+      return
+
+    checked = 0
     for _, r in df.iterrows():
       denom = str(r.get("denomination", "")).strip()
-      oid = f"GaiaSSO_{int(r['source_id'])}_{denom}"
-      if oid in SEEN_IDS:
+      num_mp = r.get("number_mp")
+      has_mp = pd.notna(num_mp) and int(num_mp or 0) > 0
+      oid = f"GaiaSSO_{int(num_mp)}_{denom}" if has_mp else f"GaiaSSO_{denom}"
+      if not denom or oid in SEEN_IDS:
         continue
+
+      # Dotiahnutie poslednej polohy RA, DEC a G magnitudy z gaiadr3.sso_observation
+      safe_denom = denom.replace("'", "''")
+      q_obs = f"""
+            SELECT TOP 1 ra, dec, g_mag
+            FROM gaiadr3.sso_observation
+            WHERE denomination = '{safe_denom}'
+            """
+      obs_df = Gaia.launch_job(q_obs).get_results().to_pandas()
+      if len(obs_df) == 0:
+        continue
+
+      ra = float(obs_df.iloc[0]["ra"])
+      dec = float(obs_df.iloc[0]["dec"])
+      mag = float(obs_df.iloc[0].get("g_mag", 18.0) or 18.0)
       ecc = float(r.get("eccentricity", 0.0) or 0.0)
       inc = float(r.get("inclination", 0.0) or 0.0)
       sma = float(r.get("semi_major_axis", 0.0) or 0.0)
-      ra = float(r["ra"])
-      dec = float(r["dec"])
-      mag = float(r.get("g_mag", 18.0) or 18.0)
+      checked += 1
 
       if ecc >= 1.0:
         cat = "HYPERBOLIC_INTERSTELLAR_CANDIDATE"
-      elif ecc >= 0.92:
+      elif ecc >= 0.75:
         cat = "EXTREME_ECCENTRICITY_COMET_OR_NEO"
       else:
         cat = "HIGH_INCLINATION_TNO_OR_CENTAUR"
 
       sim_k, sim_n, _, _ = check_simbad_and_mpc(ra, dec, None)
-      is_known = sim_k or (
-          pd.notna(r.get("number_mp")) and int(r.get("number_mp") or 0) > 0
-      )
-      mpc_lbl = (
-          f"MPC_{int(r['number_mp'])}"
-          if pd.notna(r.get("number_mp")) and int(r.get("number_mp") or 0) > 0
-          else f"UNNUMBERED_{denom}"
-      )
+      mpc_lbl = f"MPC_{int(num_mp)}" if has_mp else f"UNNUMBERED_{denom}"
 
       row = {
           "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -242,9 +256,10 @@ def scan_gaia_sso_orbits():
               f"e={ecc:.5f} | inc={inc:.2f} deg | a={sma:.3f} AU | {mpc_lbl}"
           ),
       }
-      save_discovery(row, is_known=is_known)
+      save_discovery(row, is_known=(sim_k or has_mp))
+    print(f"  [Gaia SSO] Skontrolovanych {checked} drah z gaiadr3.sso_orbits.")
   except Exception as e:
-    print(f"[Gaia SSO info] {e}")
+    print(f"  [Gaia SSO info] {e}")
 
 
 def main():
@@ -256,9 +271,10 @@ def main():
     print(f"\n--- Cyklus #{cycle} | Uplynulo: {elapsed_min:.1f} / 325 min ---")
     scan_alerce_sso_stream()
     scan_gaia_sso_orbits()
-    time.sleep(15)
+    time.sleep(10)
   print("=== MODUL 6 USPESNE DOKONCIL 5.5H BEH ===")
 
 
 if __name__ == "__main__":
   main()
+
