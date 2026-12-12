@@ -49,14 +49,14 @@ visited = (
 
 S = requests.Session()
 
-S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-JWST-HighZ/4.3"})
+S.headers.update({"User-Agent": "Mozilla/5.0 AstroHunter-JWST-HighZ/4.4"})
 
 
 SIMBAD_ENDPOINTS = [
 
-    "https://u-strasbg.fr",
+    "https://unistra.fr",
 
-    "http://u-strasbg.fr",
+    "https://unistra.fr",
 
 ]
 
@@ -130,7 +130,7 @@ STATS = {
 
     "catalogs": 0,
 
-    "ultra_high_z": 0,
+    "early_universe": 0,
 
     "simbad_match": 0,
 
@@ -152,45 +152,41 @@ def check_simbad_ned_hst(ra, dec, rad_arcsec=3.5):
 
   sim_ok = False
 
-  for ep in SIMBAD_ENDPOINTS:
+  try:
 
-    try:
+    r = S.post(
 
-      r = S.post(
+        "https://unistra.fr",
 
-          ep,
+        data={
 
-          data={
+            "request": "doQuery",
 
-              "request": "doQuery",
+            "lang": "adql",
 
-              "lang": "adql",
+            "format": "csv",
 
-              "format": "csv",
+            "query": q,
 
-              "query": q,
+        },
 
-          },
+        timeout=10,
 
-          timeout=10,
+    )
 
-      )
+    if r.status_code == 200 and "main_id" in r.text:
 
-      if r.status_code == 200 and "main_id" in r.text:
+      sim_ok = True
 
-        sim_ok = True
+      lines = [l.strip() for l in r.text.strip().splitlines() if l.strip()]
 
-        lines = [l.strip() for l in r.text.strip().splitlines() if l.strip()]
+      if len(lines) > 1:
 
-        if len(lines) > 1:
+        return "SIMBAD_MATCH", lines[1].replace('"', ""), False
 
-          return "SIMBAD_MATCH", lines[1].replace('"', ""), False
+  except Exception:
 
-        break
-
-    except Exception:
-
-      continue
+    pass
 
 
   if not sim_ok:
@@ -243,7 +239,7 @@ def check_simbad_ned_hst(ra, dec, rad_arcsec=3.5):
     pass
 
 
-  return "NO_SIMBAD", "100%_NEW_JWST_ULTRA_HIGH_Z", hst_dropout
+  return "NO_SIMBAD", "100%_NEW_JWST_EARLY_UNIVERSE", hst_dropout
 
 
 
@@ -264,11 +260,11 @@ def save_jwst(row):
 
   if grp == "NO_SIMBAD":
 
-    STATS["ultra_high_z"] += 1
+    STATS["early_universe"] += 1
 
     print(
 
-        f" [JWST NO_SIMBAD | {kat:<20}] {row['obj_id']:<26} | RA={row['ra']}"
+        f" [JWST NO_SIMBAD | {kat:<16}] {row['obj_id']:<26} | RA={row['ra']}"
 
         f" DEC={row['dec']} | {row['metrics']}",
 
@@ -284,7 +280,7 @@ def save_jwst(row):
 
 print(
 
-    "=== LOVEC NAJSTARSICH GALAXII JWST (5.5H | LEN ULTRA_HIGH_Z z>10"
+    "=== LOVEC NAJSTARSICH GALAXII JWST (5.5H | LEN EARLY_UNIVERSE z>10"
 
     " DROPOUT) ===",
 
@@ -485,7 +481,7 @@ while time.time() < t_end and len(cat_products) > 0:
 
             "source": "GITHUB_JWST_MAST",
 
-            "category": "ULTRA_HIGH_Z_DROPOUT",
+            "category": "EARLY_UNIVERSE",
 
             "obj_id": f"JWST-{fn[:16]}-{si}",
 
@@ -519,15 +515,19 @@ while time.time() < t_end and len(cat_products) > 0:
 
   print(
 
-      f"[JWST {mins:>3}m] Katalogov: {STATS['catalogs']} | ULTRA_HIGH_Z (z>10"
+      f"[JWST {mins:>3}m] Katalogov: {STATS['catalogs']} | EARLY_UNIVERSE (z>10"
 
-      f" dropout): {STATS['ultra_high_z']} | SIMBAD_MATCH: {STATS['simbad_match']}",
+      f" dropout): {STATS['early_universe']} | SIMBAD_MATCH:"
+
+      f" {STATS['simbad_match']}",
 
       flush=True,
 
   )
 
 
-print("=== 5.5H BLOK JWST HIGH-Z DOKONCENY - UKLADAM OBJEVY ===", flush=True)
+print("=== 5.5H BLOK JWST EARLY_UNIVERSE DOKONCENY - UKLADAM OBJEVY ===", flush=True)
+
+
 
 
