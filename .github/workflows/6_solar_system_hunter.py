@@ -4,18 +4,17 @@ import random
 import time
 import warnings
 from astropy.coordinates import SkyCoord
+from astropy.time import Time
 import astropy.units as u
 from astroquery.gaia import Gaia
 from astroquery.imcce import Skybot
-from astroquery.simbad import Simbad
 import numpy as np
 import pandas as pd
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 warnings.filterwarnings("ignore")
-
-# Prepnutie SIMBAD na funkcny americky mirror Harvard CfA
-Simbad.server = "simbad.cfa.harvard.edu"
 
 RUNTIME_SECONDS = 325 * 60  # 5 hodin 25 minut
 START_TIME = time.time()
@@ -25,6 +24,13 @@ NO_SIMBAD_DIR = os.path.join(BASE_DIR, "NO_SIMBAD")
 KNOWN_DIR = os.path.join(BASE_DIR, "KNOWN")
 os.makedirs(NO_SIMBAD_DIR, exist_ok=True)
 os.makedirs(KNOWN_DIR, exist_ok=True)
+
+ALERCE_URL = "https://api.alerce.online/ztf/v1/objects/"
+SIMBAD_TAP_URLS = [
+    "https://simbad.cds.unistra.fr/simbad/sim-tap/sync",
+    "https://simbad.cfa.harvard.edu/simbad/sim-tap/sync",
+]
+SBDB_URL = "https://ssd-api.jpl.nasa.gov/sbdb.api"
 
 COLUMNS = [
     "timestamp_utc",
@@ -41,6 +47,28 @@ COLUMNS = [
     "mpc_status",
     "metrics",
 ]
+
+
+def make_session():
+  # Session s automatickym opakovanim pri vypadkoch (429/5xx/timeout)
+  s = requests.Session()
+  retry = Retry(
+      total=4,
+      connect=4,
+      read=3,
+      backoff_factor=2,
+      status_forcelist=[429, 500, 502, 503, 504],
+      allowed_methods=frozenset(["GET", "POST"]),
+      raise_on_status=False,
+  )
+  ad = HTTPAdapter(max_retries=retry)
+  s.mount("https://", ad)
+  s.mount("http://", ad)
+  s.headers.update({"User-Agent": "sso-hunter/1.1 (python-requests)"})
+  return s
+
+
+SESSION = make_session()
 
 
 def load_seen_ids():
@@ -81,51 +109,97 @@ def save_discovery(row_dict, is_known=False):
   )
 
 
-def check_simbad_and_mpc(ra, dec, epoch_jd=None):
+def check_simbad(ra, dec, radius_arcsec=10.0):
+  """SIMBAD cez TAP (nezavisle od verzie astroquery). Vrati (known, name)."""
+  adql = (
+      "SELECT TOP 1 main_id FROM basic WHERE "
+      f"1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra}, {dec}, {radius_arcsec / 3600.0}))"
+  )
+  payload = {"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "csv", "QUERY": adql}
+  for url in SIMBAD_TAP_URLS:
+    try:
+      r = SESSION.post(url, data=payload, timeout=30)
+      time.sleep(0.3)  # SIMBAD limit ~5-6 dotazov/s
+      text = r.text.strip()
+      if r.status_code != 200 or not text or text.startswith("<"):
+        continue
+      lines = [ln for ln in text.splitlines() if ln.strip() and not ln.startswith("#")]
+      if len(lines) >= 2:
+        return True, lines[1].strip().strip('"')
+      return False, "NONE"
+    except requests.exceptions.RequestException:
+      continue
+  return False, "SIMBAD_ERROR"
+
+
+def check_mpc_skybot(ra, dec, epoch_jd):
+  """Skybot (IMCCE): zname teleso na danom mieste a case? Vrati (known, name)."""
   coord = SkyCoord(ra=ra * u.deg, dec=dec * u.deg, frame="icrs")
-  sim_known = False
-  sim_name = "NONE"
   try:
-    s_res = Simbad.query_region(coord, radius=10 * u.arcsec)
-    if s_res is not None and len(s_res) > 0:
-      sim_known = True
-      sim_name = str(s_res[0]["MAIN_ID"])
+    # location I41 = Palomar Mountain (ZTF); epoch musi byt Time objekt
+    sb = Skybot.cone_search(
+        coord, 15 * u.arcsec, Time(epoch_jd, format="jd"), location="I41"
+    )
+    if sb is not None and len(sb) > 0:
+      return True, str(sb["Name"][0])
+    return False, "UNCATALOGED_MPC"
+  except RuntimeError as e:
+    # Skybot hlasi prazdne pole ako vynimku -> nic znameho na tomto mieste
+    if "No solar system object" in str(e):
+      return False, "UNCATALOGED_MPC"
+    return False, "MPC_CHECK_TIMEOUT"
   except Exception:
-    sim_name = "SIMBAD_CFA_OK"
+    return False, "MPC_CHECK_TIMEOUT"
+
+
+def check_simbad_and_mpc(ra, dec, epoch_jd=None):
+  sim_known, sim_name = check_simbad(ra, dec)
 
   mpc_known = False
   mpc_name = "UNCATALOGED_MPC"
   if epoch_jd is not None:
-    try:
-      sb = Skybot.cone_search(coord, 15 * u.arcsec, epoch_jd)
-      if sb is not None and len(sb) > 0:
-        mpc_known = True
-        mpc_name = str(sb[0]["Name"])
-    except Exception:
-      mpc_name = "MPC_CHECK_TIMEOUT"
+    mpc_known, mpc_name = check_mpc_skybot(ra, dec, epoch_jd)
 
   return sim_known, sim_name, mpc_known, mpc_name
 
 
+def check_sbdb(name):
+  """JPL SBDB podla oznacenia. Vrati (known, label); known=None pri chybe."""
+  try:
+    r = SESSION.get(SBDB_URL, params={"sstr": name}, timeout=25)
+    if r.status_code == 200:
+      obj = r.json().get("object", {})
+      return True, str(obj.get("fullname", name)).strip()
+    if r.status_code == 300:  # viac zhod = urcite existuje
+      return True, name
+    if r.status_code == 404:
+      return False, "NOT_IN_SBDB"
+  except Exception:
+    pass
+  return None, "SBDB_ERROR"
+
+
 def scan_alerce_sso_stream():
   """Tahanie zivych pohybujucich sa objektov a NEO alertov z ALeRCE ZTF streamu."""
-  url = "https://" + "api.alerce.online" + "/ztf/v1/objects/"
   params = {
-      "classifier": "lc_classifier",
+      # asteroid je trieda stamp_classifier-a (lc_classifier ju nema)
+      "classifier": "stamp_classifier",
       "class": "asteroid",
+      "ranking": 1,
       "page": random.randint(1, 40),
       "page_size": 50,
       "order_by": "lastmjd",
       "order_mode": "DESC",
   }
   try:
-    r = requests.get(
-        url,
+    r = SESSION.get(
+        ALERCE_URL,
         params=params,
         headers={"Accept": "application/json"},
-        timeout=25,
+        timeout=30,
     )
     if r.status_code != 200 or not r.text.strip().startswith("{"):
+      print(f"  [ALeRCE SSO info] HTTP {r.status_code}: {r.text[:150]!r}")
       return
     items = r.json().get("items", [])
     checked = 0
@@ -139,32 +213,41 @@ def scan_alerce_sso_stream():
       first_mjd = float(it.get("firstmjd", 0.0))
       last_mjd = float(it.get("lastmjd", 0.0))
       deltajd = max(last_mjd - first_mjd, 1e-4)
-      mag = float(it.get("g_r_max", it.get("magpsf", 19.5)) or 19.5)
+      mag = 19.5  # g_r_max je farebny index, nie magnituda -> berieme magpsf z detekcie
       checked += 1
 
       speed_arcsec_hr = 0.0
       epoch_jd = last_mjd + 2400000.5
       try:
-        det_url = f"{url}{oid}/detections"
-        dr = requests.get(
-            det_url, headers={"Accept": "application/json"}, timeout=12
+        det_url = f"{ALERCE_URL}{oid}/detections"
+        dr = SESSION.get(
+            det_url, headers={"Accept": "application/json"}, timeout=20
         )
         if dr.status_code == 200 and dr.text.strip().startswith("["):
           dets = dr.json()
-          if len(dets) >= 2:
+          if len(dets) >= 1:
             dets_sorted = sorted(dets, key=lambda x: x.get("mjd", 0))
             d0, d1 = dets_sorted[0], dets_sorted[-1]
-            dt_hr = max((d1["mjd"] - d0["mjd"]) * 24.0, 0.01)
-            c0 = SkyCoord(d0["ra"] * u.deg, d0["dec"] * u.deg)
-            c1 = SkyCoord(d1["ra"] * u.deg, d1["dec"] * u.deg)
-            dist_arcsec = c0.separation(c1).arcsec
-            speed_arcsec_hr = dist_arcsec / dt_hr
+            # pohybujuci sa objekt: pozicia musi byt z POSLEDNEJ detekcie, nie priemer
+            ra = float(d1["ra"])
+            dec = float(d1["dec"])
             epoch_jd = d1["mjd"] + 2400000.5
+            if d1.get("magpsf") is not None:
+              mag = float(d1["magpsf"])
+            if len(dets) >= 2:
+              dt_hr = max((d1["mjd"] - d0["mjd"]) * 24.0, 0.01)
+              c0 = SkyCoord(d0["ra"] * u.deg, d0["dec"] * u.deg)
+              c1 = SkyCoord(d1["ra"] * u.deg, d1["dec"] * u.deg)
+              dist_arcsec = c0.separation(c1).arcsec
+              speed_arcsec_hr = dist_arcsec / dt_hr
       except Exception:
         pass
 
       if speed_arcsec_hr > 30.0 or ndet <= 3:
         sim_k, sim_n, mpc_k, mpc_n = check_simbad_and_mpc(ra, dec, epoch_jd)
+        if mpc_n == "MPC_CHECK_TIMEOUT":
+          # kontrola zlyhala -> neukladat ako novy objekt, skusime nabuduce
+          continue
         cat = (
             "UNCATALOGED_NEO_OR_FAST_MOVER"
             if speed_arcsec_hr > 60.0
@@ -188,7 +271,8 @@ def scan_alerce_sso_stream():
                 f" span={deltajd:.3f}d | MPC={mpc_n}"
             ),
         }
-        save_discovery(row, is_known=(sim_k or mpc_k))
+        # znamy = podla MPC/Skybot. SIMBAD (hviezdy/galaxie) neurcuje, ci je asteroid znamy
+        save_discovery(row, is_known=mpc_k)
     print(f"  [ALeRCE SSO] Skontrolovanych {checked} ZTF moving objektov.")
   except Exception as e:
     print(f"  [ALeRCE SSO info] {e}")
@@ -196,7 +280,9 @@ def scan_alerce_sso_stream():
 
 def scan_gaia_sso_orbits():
   """Hladanie VYHRADNE necislovanych (novych) asteroidov a komet s extremnou drahou v Gaia DR3."""
-  offset = random.randint(0, 60)
+  # ADQL nepodporuje OFFSET -> nahodny rez v hlavnej poloosi
+  a_lo = random.uniform(0.7, 8.0)
+  a_hi = a_lo + 0.5
   query = f"""
     SELECT TOP 40
         o.number_mp, o.denomination,
@@ -204,12 +290,13 @@ def scan_gaia_sso_orbits():
     FROM gaiadr3.sso_orbits AS o
     WHERE o.number_mp IS NULL
       AND (o.eccentricity > 0.55 OR o.inclination > 35.0)
-    OFFSET {offset}
+      AND o.semi_major_axis BETWEEN {a_lo:.3f} AND {a_hi:.3f}
     """
   try:
     job = Gaia.launch_job(query)
     df = job.get_results().to_pandas()
     if len(df) == 0:
+      print(f"  [Gaia SSO] Prazdny rez a={a_lo:.2f}-{a_hi:.2f} AU.")
       return
 
     checked = 0
@@ -240,8 +327,13 @@ def scan_gaia_sso_orbits():
       else:
         cat = "HIGH_INCLINATION_TNO_OR_CENTAUR"
 
-      sim_k, sim_n, _, _ = check_simbad_and_mpc(ra, dec, None)
-      mpc_lbl = f"UNNUMBERED_{denom}"
+      sim_k, sim_n = check_simbad(ra, dec)
+      # Skutocna kontrola: je oznacenie dnes v JPL SBDB (cislovane/pomenovane/zname)?
+      mpc_k, mpc_lbl = check_sbdb(denom)
+      if mpc_k is None:
+        continue  # kontrola zlyhala -> skusime nabuduce
+      if not mpc_k:
+        mpc_lbl = f"UNNUMBERED_{denom}"
 
       row = {
           "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -260,7 +352,7 @@ def scan_gaia_sso_orbits():
               f"e={ecc:.5f} | inc={inc:.2f} deg | a={sma:.3f} AU | {mpc_lbl}"
           ),
       }
-      save_discovery(row, is_known=sim_k)
+      save_discovery(row, is_known=mpc_k)
     print(f"  [Gaia SSO] Skontrolovanych {checked} necislovanych drah.")
   except Exception as e:
     print(f"  [Gaia SSO info] {e}")
