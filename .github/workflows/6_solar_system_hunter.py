@@ -105,8 +105,9 @@ def check_simbad_and_mpc(ra, dec, epoch_jd=None):
 
 
 def scan_alerce_sso_stream():
-  """Tahanie zivych pohybujucich sa objektov a NEO alertov z ALeRCE ZTF streamu."""
-  url = "https://alerce.online"
+  """Tahanie zivych pohybujucich sa objektov a NEO alertov z ALeRCE ZTF streamu."" 
+  
+      url = "https://" + "api.alerce.online" + "/ztf/v1/objects/"
   params = {
       "classifier": "lc_classifier",
       "class": "asteroid",
@@ -142,7 +143,8 @@ def scan_alerce_sso_stream():
       speed_arcsec_hr = 0.0
       epoch_jd = last_mjd + 2400000.5
       try:
-        det_url = f"https://alerce.online{oid}/detections"
+              det_url = f"{url}{oid}/detections"
+
         dr = requests.get(
             det_url, headers={"Accept": "application/json"}, timeout=12
         )
@@ -193,7 +195,7 @@ def scan_alerce_sso_stream():
 
 def scan_gaia_sso_orbits():
   """Hladanie VYHRADNE necislovanych (novych) asteroidov a komet s extremnou drahou v Gaia DR3."""
-  offset = random.randint(0, 800)
+  offset = random.randint(0, 60)
   query = f"""
     SELECT TOP 40
         o.number_mp, o.denomination,
