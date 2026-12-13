@@ -1,0 +1,6 @@
+timestamp_utc,source_mission,category,object_id,ra_deg,dec_deg,mag,speed_arcsec_hr,eccentricity,inclination_deg,simbad_status,mpc_status,metrics
+2026-12-12T18:52:56.061850+00:00,ZTF_ALeRCE_SSO,UNCATALOGED_NEO_OR_FAST_MOVER,ZTF26aclsjnr,110.01738,29.1040777,19.71,63.18,,,NONE,1998 SB25,speed=63.2 arcsec/hr | ndet=2 | span=0.000d | MPC=1998 SB25
+2026-12-12T18:53:32.659990+00:00,ZTF_ALeRCE_SSO,UNCATALOGED_NEO_OR_FAST_MOVER,ZTF26aclsjxz,110.2536152,26.9798659,19.76,79.72,,,NONE,2001 YH25,speed=79.7 arcsec/hr | ndet=2 | span=0.000d | MPC=2001 YH25
+2026-12-12T19:54:42.926416+00:00,ZTF_ALeRCE_SSO,UNCATALOGED_NEO_OR_FAST_MOVER,ZTF26aclsiym,198.0980999,-2.7399719,16.53,61.77,,,NONE,Sofala,speed=61.8 arcsec/hr | ndet=2 | span=0.000d | MPC=Sofala
+2026-12-12T19:56:02.705629+00:00,ZTF_ALeRCE_SSO,UNCATALOGED_NEO_OR_FAST_MOVER,ZTF26aclsher,200.5566287,4.5645996,16.97,60.08,,,NONE,Weir,speed=60.1 arcsec/hr | ndet=2 | span=0.001d | MPC=Weir
+2026-12-12T19:56:28.814517+00:00,ZTF_ALeRCE_SSO,UNCATALOGED_NEO_OR_FAST_MOVER,ZTF26aclsiii,196.1508701,-2.527546,18.19,70.92,,,NONE,Fleischer,speed=70.9 arcsec/hr | ndet=2 | span=0.000d | MPC=Fleischer
