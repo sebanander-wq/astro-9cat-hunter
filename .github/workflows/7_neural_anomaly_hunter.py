@@ -1,141 +1,1061 @@
-name: 7 - PyTorch Beta-VAE Neural Ranker & Zenodo/AMAVET Visualizer
+#!/usr/bin/env python3
+"""
+MODUL 7: Overenie + Beta-VAE / IsolationForest zebricek + publikacne grafy.
 
-on:
-  workflow_dispatch:
-    inputs:
-      verify_budget_min:
-        description: "Max. minut na online overovanie (SIMBAD/Gaia/SBDB)"
-        default: "35"
-      cache_ttl_days:
-        description: "Ako dlho (dni) plati cache overenia"
-        default: "14"
-      commit_plots:
-        description: "Commitnut aj PNG grafy (true/false)"
-        default: "true"
-      soft_checks:
-        description: "Doplnkove kontroly VSX (premenne) a TOI (tranzity) 1/0"
-        default: "1"
-      input_exclude:
-        description: "Regex na vylucenie vstupnych suborov (napr. TEST_|RAW_), prazdne = nic"
-        default: ""
-  schedule:
-    - cron: '55 */6 * * *'
+Vstup : VSETKY CSV pod OBJEVY/ (NO_SIMBAD, KNOWN, SIMBAD_MATCH, RAW_*, TEST_*, *_ALL.csv ...).
+        Povodne zaradenie do priecinka sa ignoruje - kazdy objekt sa overi znova a
+        vysledok sa porovna s povodnym oznacenim (RECLASSIFICATION_REPORT.csv).
+Vystup: OBJEVY/MASTER_NEURAL_RANKED_NO_SIMBAD.csv   zebricek overenych novych objektov
+        OBJEVY/REJECTED_KNOWN.csv                   co a preco sa vyradilo ako znamy objekt
+        OBJEVY/PENDING_CHECK.csv                    co sa nepodarilo overit (siet/limit) -> nabuduce
+        OBJEVY/RECLASSIFICATION_REPORT.csv          povodne oznacenie vs. vysledok overenia (VSETKY objekty)
+        OBJEVY/INPUT_INVENTORY.csv                  ktore subory sa precitali / preskocili a preco
+        OBJEVY/SUMMARY_NEURAL.md                    top N prehlad
+        OBJEVY/PLOTS_ZENODO_AMAVET/*.png            300 DPI grafy
 
-permissions:
-  contents: write
+Premenne prostredia (volitelne):
+  VERIFY_BUDGET_MIN (35)  max. cas na online overovanie
+  CACHE_TTL_DAYS    (14)  ako dlho platí vysledok overenia
+  TOP_N             (25)
+  OBS_DEC_MIN       (-10) deklinacia, od ktorej je objekt dobre pozorovatelny zo Slovenska
+"""
 
-concurrency:
-  group: neural-ranker-group
-  cancel-in-progress: false
+from datetime import datetime, timedelta, timezone
+from io import StringIO
+from pathlib import Path
+import os
+import re
+import time
+import warnings
 
-env:
-  MPLBACKEND: Agg
-  PYTHONUNBUFFERED: "1"
-  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+import matplotlib
 
-jobs:
-  neural-rank-and-plot:
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import requests
+from astropy import units as u
+from astropy.coordinates import SkyCoord
+from requests.adapters import HTTPAdapter
+from sklearn.decomposition import PCA
+from sklearn.ensemble import IsolationForest
+from sklearn.preprocessing import RobustScaler
+import torch
+import torch.nn as nn
+from torch.utils.data import DataLoader, TensorDataset
+from urllib3.util.retry import Retry
 
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+warnings.filterwarnings("ignore")
+torch.manual_seed(42)
+np.random.seed(42)
+torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
 
-      - name: Check input data
-        id: inputs
-        run: |
-          n=$(find OBJEVY -type f -name '*.csv' \
-                ! -name 'MASTER_*' ! -name 'REJECTED_*' ! -name 'PENDING_*' \
-                ! -name 'RECLASSIFICATION_*' ! -name 'INPUT_INVENTORY*' ! -name '.*' \
-                ! -path '*PLOTS_*' 2>/dev/null | wc -l)
-          echo "Najdenych vstupnych CSV: $n"
-          if [ "$n" -gt 0 ]; then
-            echo "found=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "found=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Pod OBJEVY/ nie su ziadne vstupne CSV - nie je co overovat."
-          fi
+# ----------------------------------------------------------------------
+# Konfiguracia
+# ----------------------------------------------------------------------
+BASE_DIR = Path("OBJEVY")
+NO_SIMBAD_DIR = BASE_DIR / "NO_SIMBAD"
+PLOTS_DIR = BASE_DIR / "PLOTS_ZENODO_AMAVET"
+MASTER_CSV = BASE_DIR / "MASTER_NEURAL_RANKED_NO_SIMBAD.csv"
+CACHE_CSV = BASE_DIR / ".verification_cache.csv"
+REJECTED_CSV = BASE_DIR / "REJECTED_KNOWN.csv"
+PENDING_CSV = BASE_DIR / "PENDING_CHECK.csv"
+SUMMARY_MD = BASE_DIR / "SUMMARY_NEURAL.md"
+RECLASS_CSV = BASE_DIR / "RECLASSIFICATION_REPORT.csv"
+INVENTORY_CSV = BASE_DIR / "INPUT_INVENTORY.csv"
 
-      - name: Set up Python
-        if: steps.inputs.outputs.found == 'true'
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
+NO_SIMBAD_DIR.mkdir(parents=True, exist_ok=True)
+PLOTS_DIR.mkdir(parents=True, exist_ok=True)
 
-      - name: Cache pip
-        if: steps.inputs.outputs.found == 'true'
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/pip
-          key: pip-neural-${{ runner.os }}-py311-${{ hashFiles('.github/workflows/7_neural_anomaly_hunter.yml') }}
+BUDGET_MIN = float(os.getenv("VERIFY_BUDGET_MIN", "35"))
+CACHE_TTL_DAYS = int(os.getenv("CACHE_TTL_DAYS", "14"))
+TOP_N = int(os.getenv("TOP_N", "25"))
+OBS_DEC_MIN = float(os.getenv("OBS_DEC_MIN", "-10"))
+REQUEST_PAUSE = 0.3          # SIMBAD limit ~5-6 dotazov/s
+MAX_CONSECUTIVE_FAILS = 15   # po tolkych zlyhaniach za sebou povazujeme sluzbu za nedostupnu
 
-      - name: Install PyTorch (CPU) & dependencies
-        if: steps.inputs.outputs.found == 'true'
-        run: |
-          python -m pip install --upgrade pip
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install numpy pandas scikit-learn matplotlib astropy requests
+SIMBAD_URLS = [
+    "https://simbad.cds.unistra.fr/simbad/sim-tap/sync",
+    "https://simbad.harvard.edu/simbad/sim-tap/sync",
+    "https://simbad.cfa.harvard.edu/simbad/sim-tap/sync",
+]
+GAIA_URLS = ["https://gea.esac.esa.int/tap-server/tap/sync"]
+SBDB_URL = "https://ssd-api.jpl.nasa.gov/sbdb.api"
 
-      - name: Run verification, Beta-VAE ranking & 300 DPI plots
-        if: steps.inputs.outputs.found == 'true'
-        env:
-          VERIFY_BUDGET_MIN: ${{ github.event.inputs.verify_budget_min || '35' }}
-          CACHE_TTL_DAYS: ${{ github.event.inputs.cache_ttl_days || '14' }}
-          SOFT_CHECKS: ${{ github.event.inputs.soft_checks || '1' }}
-          INPUT_EXCLUDE: ${{ github.event.inputs.input_exclude || '(?!)' }}
-        run: python -u .github/workflows/7_neural_anomaly_hunter.py
+SIMBAD_RADIUS_STELLAR = 10.0     # arcsec (vlastny pohyb hviezd)
+SIMBAD_RADIUS_EXTRAGAL = 3.0     # arcsec (v hlbokych poliach by 10" vyradilo skoro vsetko)
 
-      - name: Upload plots & catalog as artifact
-        if: always() && steps.inputs.outputs.found == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: neural-ranker-output
-          path: |
-            OBJEVY/MASTER_NEURAL_RANKED_NO_SIMBAD.csv
-            OBJEVY/SUMMARY_NEURAL.md
-            OBJEVY/REJECTED_KNOWN.csv
-            OBJEVY/PENDING_CHECK.csv
-            OBJEVY/RECLASSIFICATION_REPORT.csv
-            OBJEVY/INPUT_INVENTORY.csv
-            OBJEVY/PLOTS_ZENODO_AMAVET/
-          if-no-files-found: ignore
-          retention-days: 14
+CATEGORY_PRIORITY = {
+    "HYPERBOLIC_INTERSTELLAR_CANDIDATE": 1,
+    "ISOLATED_BH": 2,
+    "ISOLATED_BH_CANDIDATE": 2,
+    "EARLY_UNIVERSE_DROPOUT_GALAXY": 3,
+    "ULTRA_HIGH_Z_OR_DUSTY_AGN": 3,
+    "ULTRA_HIGH_Z_CANDIDATE": 3,
+    "SPEC_CONFIRMED_HIGHZ": 3,
+    "PHOT_CANDIDATE_UNCONFIRMED": 3,
+    "TRANSIT_OR_EB": 4,
+    "EXOPLANET_OR_TRANSIT_CANDIDATE": 4,
+    "SUPERNOVA": 5,
+    "SUPERNOVA_CANDIDATE": 5,
+    "CV_NOVA": 6,
+    "AGN_TRANSIENT": 7,
+    "AGN_OR_QUASAR_CANDIDATE": 7,
+    "UNCATALOGED_NEO_OR_FAST_MOVER": 8,
+    "EXTREME_ECCENTRICITY_COMET_OR_NEO": 8,
+    "ZTF_MOVING_OBJECT_CANDIDATE": 8,
+    "HIGH_INCLINATION_TNO_OR_CENTAUR": 8,
+    "YSO_PROTOSTAR_CANDIDATE": 9,
+    "STELLAR_STREAM": 10,
+    "STELLAR_STREAM_CANDIDATE": 10,
+    "PERIODIC_VAR": 11,
+    "PERIODIC_VARIABLE": 11,
+    "GAIA_ANOMALY": 12,
+    "ANOMALY_CANDIDATE": 12,
+}
+EXCLUDED_CATEGORIES = {"OPEN_CLUSTER", "OPEN_CLUSTER_CANDIDATE"}
 
-      - name: Commit results
-        if: success() && steps.inputs.outputs.found == 'true'
-        env:
-          COMMIT_PLOTS_INPUT: ${{ github.event.inputs.commit_plots }}
-        run: |
-          git config user.name "Neural Ranker Bot"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+SSO_TOKENS = ("SSO", "NEO", "COMET", "HYPERBOLIC", "MOVING", "TNO", "CENTAUR", "FAST_MOVER", "ASTEROID")
+EXTRAGAL_TOKENS = ("HIGH_Z", "DROPOUT", "AGN", "QSO", "QUASAR", "GALAXY", "SPEC_CONFIRMED", "PHOT_CANDIDATE")
+VAR_TOKENS = {"VAR", "VARIABLE", "TRANSIT", "EB", "CV", "NOVA", "PERIODIC"}
+AGN_TOKENS = ("AGN", "QSO", "QUASAR")
 
-          # CSV/MD sa commituju vzdy; PNG len pri rucnom behu alebo 1x denne (00:55 UTC),
-          # inak by 300 DPI obrazky zbytocne nafukovali repozitar.
-          paths="OBJEVY/MASTER_NEURAL_RANKED_NO_SIMBAD.csv OBJEVY/.verification_cache.csv OBJEVY/SUMMARY_NEURAL.md OBJEVY/REJECTED_KNOWN.csv OBJEVY/PENDING_CHECK.csv OBJEVY/RECLASSIFICATION_REPORT.csv OBJEVY/INPUT_INVENTORY.csv"
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            [ "$COMMIT_PLOTS_INPUT" != "false" ] && paths="$paths OBJEVY/PLOTS_ZENODO_AMAVET"
-          elif [ "$(date -u +%H)" = "00" ]; then
-            paths="$paths OBJEVY/PLOTS_ZENODO_AMAVET"
-          fi
 
-          for p in $paths; do
-            if [ -e "$p" ]; then git add -A -- "$p"; fi
-          done
-          # smazane subory (napr. PENDING_CHECK.csv po uspesnom overeni)
-          git add -u -- OBJEVY/PENDING_CHECK.csv 2>/dev/null || true
+def log(msg):
+    print(msg, flush=True)
 
-          if git diff --staged --quiet; then
-            echo "Ziadne zmeny na commit."
-            exit 0
-          fi
-          git commit -m "Neural Ranker: aktualizovany zebricek a grafy [skip ci]"
 
-          for i in 1 2 3 4 5; do
-            git pull --rebase --autostash origin "${GITHUB_REF_NAME}" \
-              && git push origin "HEAD:${GITHUB_REF_NAME}" && exit 0
-            echo "Push zlyhal (pokus $i), skusam znova..."
-            sleep $((i * 5))
-          done
-          echo "::error::Nepodarilo sa pushnut zmeny."
-          exit 1
+# ----------------------------------------------------------------------
+# HTTP
+# ----------------------------------------------------------------------
+def make_session():
+    s = requests.Session()
+    retry = Retry(
+        total=3, connect=3, read=3, backoff_factor=1.5,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=frozenset(["GET", "POST"]),
+        raise_on_status=False,
+    )
+    ad = HTTPAdapter(max_retries=retry)
+    s.mount("https://", ad)
+    s.mount("http://", ad)
+    s.headers.update({"User-Agent": "neural-ranker/2.0 (github-actions; python-requests)"})
+    return s
+
+
+SESSION = make_session()
+
+
+def tap_csv(urls, adql, timeout=25):
+    """ADQL -> DataFrame. None = sluzba nedostupna/chyba, prazdny DataFrame = bez vysledku."""
+    payload = {"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "csv", "QUERY": adql}
+    for url in urls:
+        try:
+            r = SESSION.post(url, data=payload, timeout=timeout)
+        except requests.RequestException:
+            continue
+        text = r.text.strip()
+        if r.status_code != 200 or not text or text.startswith("<"):
+            continue
+        try:
+            return pd.read_csv(StringIO(text), comment="#")
+        except pd.errors.EmptyDataError:
+            return pd.DataFrame()
+        except Exception:
+            continue
+    return None
+
+
+# ----------------------------------------------------------------------
+# Pomocne klasifikatory kategorii
+# ----------------------------------------------------------------------
+VIZIER_URLS = ["https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync"]
+TOI_URLS = ["https://exoplanetarchive.ipac.caltech.edu/TAP/sync"]
+SOFT_CHECKS = os.getenv("SOFT_CHECKS", "1") == "1"      # VSX + TOI (ich vypadok neblokuje)
+TRANSIENT_OTYPES = {"SN", "SN*", "SN?", "No*", "No?", "CV*", "CV?", "DN*", "NL*", "AM*", "Nv*"}
+
+OUTPUT_NAME_RE = re.compile(
+    r"^(MASTER_|REJECTED_|PENDING_|SUMMARY_|RECLASSIFICATION_|INPUT_INVENTORY|\.)", re.I
+)
+EXTRA_EXCLUDE = re.compile(os.getenv("INPUT_EXCLUDE", r"(?!)"))     # defaultne nic navyse
+
+RA_ALIASES = ("ra_deg", "ra", "raj2000", "ra_icrs", "ra_j2000", "meanra", "radeg",
+              "ra_degree", "_raj2000", "ra_gaia", "ra_x")
+DEC_ALIASES = ("dec_deg", "dec", "dej2000", "dec_icrs", "dec_j2000", "meandec", "decdeg",
+               "dec_degree", "_dej2000", "dec_gaia", "dec_x")
+ID_ALIASES = ("object_id", "objectid", "oid", "tic_id", "tic", "source_id", "gaia_source_id",
+              "gaia_id", "id", "designation", "name")
+CAT_ALIASES = ("category", "finkclass", "fink_class", "classification", "class", "type")
+SSO_COLS = ("speed_arcsec_hr", "eccentricity", "inclination_deg", "denomination")
+
+
+def is_sso(category, source_file="", mission=""):
+    c = str(category).upper()
+    f = str(source_file).upper()
+    return (
+        (f.startswith("SSO_") and "QSO" not in f)      # SSO_QSO_* je zmiesany subor
+        or str(mission).upper().endswith("_SSO")
+        or any(t in c for t in SSO_TOKENS)
+    )
+
+
+def is_extragal(category):
+    c = str(category).upper()
+    return any(t in c for t in EXTRAGAL_TOKENS)
+
+
+def is_transient(category):
+    c = str(category).upper()
+    tokens = set(c.split("_"))
+    return (any(t in c for t in ("SUPERNOVA", "TRANSIENT", "KILONOVA"))
+            or bool(tokens & {"SN", "NOVA", "TDE", "FLARE", "OUTBURST"}))
+
+
+def truthy(x):
+    return str(x).strip().lower() in ("true", "1", "t", "yes")
+
+
+# ----------------------------------------------------------------------
+# Overovanie
+# ----------------------------------------------------------------------
+def simbad_hits(ra, dec, rad_arcsec):
+    """Zoznam (main_id, otype) v okruhu; None = SIMBAD nedostupny."""
+    adql = (
+        "SELECT TOP 5 main_id, otype FROM basic WHERE "
+        f"1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra}, {dec}, {rad_arcsec / 3600.0}))"
+    )
+    df = tap_csv(SIMBAD_URLS, adql, timeout=25)
+    if df is None:
+        return None
+    if len(df) == 0 or "main_id" not in df.columns:
+        return []
+    ot = df["otype"] if "otype" in df.columns else pd.Series([""] * len(df))
+    return [(str(a).strip(), str(b).strip()) for a, b in zip(df["main_id"], ot)]
+
+
+def soft_vsx(ra, dec, rad=5.0):
+    adql = ('SELECT TOP 3 * FROM "B/vsx/vsx" WHERE 1=CONTAINS('
+            f"POINT('ICRS', RAJ2000, DEJ2000), CIRCLE('ICRS', {ra}, {dec}, {rad / 3600.0}))")
+    df = tap_csv(VIZIER_URLS, adql, timeout=40)
+    if df is None:
+        return None
+    if len(df) == 0:
+        return ""
+    return str(df["Name"].iloc[0]) if "Name" in df.columns else str(df.iloc[0, 0])
+
+
+def soft_toi(ra, dec, rad=6.0):
+    adql = ("SELECT TOP 3 toi, tid FROM toi WHERE 1=CONTAINS("
+            f"POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra}, {dec}, {rad / 3600.0}))")
+    df = tap_csv(TOI_URLS, adql, timeout=40)
+    if df is None:
+        return None
+    if len(df) == 0:
+        return ""
+    return f"TOI-{df['toi'].iloc[0]}" if "toi" in df.columns else "TOI"
+
+
+def verify_sso(obj_id):
+    name = re.sub(r"^GaiaSSO(_UNNUM)?_", "", str(obj_id)).strip()
+    if not name or name.upper().startswith("ZTF"):
+        # ZTF alerty nemaju oznacenie ani cas pozorovania v CSV -> nemozno znovu overit
+        return "NEW", "SSO_ZTF_NOT_RECHECKED", "N/A"
+    try:
+        rs = SESSION.get(SBDB_URL, params={"sstr": name}, timeout=20)
+    except requests.RequestException:
+        return "FAILED", "SBDB_UNREACHABLE", "N/A"
+    if rs.status_code in (200, 300):
+        return "KNOWN", f"KNOWN_SBDB:{name}", "N/A"
+    if rs.status_code == 404:
+        return "NEW", "VERIFIED_NEW_SSO", "N/A"
+    return "FAILED", f"SBDB_HTTP_{rs.status_code}", "N/A"
+
+
+def verify_single_object(ra, dec, category, obj_id, source_file="", mission=""):
+    """Vrati (stav, dovod, cistota_oblohy). stav: NEW | KNOWN | FAILED."""
+    cat = str(category).upper()
+    if is_sso(cat, source_file, mission):
+        return verify_sso(obj_id)
+
+    extragal = is_extragal(cat)
+    transient = is_transient(cat)
+    tokens = set(cat.split("_"))
+
+    # --- SIMBAD ---
+    rad = SIMBAD_RADIUS_EXTRAGAL if extragal else SIMBAD_RADIUS_STELLAR
+    hits = simbad_hits(ra, dec, rad)
+    if hits is None:
+        return "FAILED", "SIMBAD_UNREACHABLE", "N/A"
+    if transient:
+        # hostitelska galaxia/hviezda v SIMBAD nie je znamy transient; pocita sa len transientny otype
+        tr = [h for h in hits if h[1] in TRANSIENT_OTYPES or h[1].startswith("SN")]
+        if tr:
+            return "KNOWN", f"KNOWN_SIMBAD_TRANSIENT:{tr[0][0]}({tr[0][1]})", "N/A"
+    elif hits:
+        return "KNOWN", f"KNOWN_SIMBAD:{hits[0][0]}({hits[0][1]})", "N/A"
+
+    # --- Gaia DR3 ---
+    adql_gaia = (
+        "SELECT TOP 20 source_id, phot_g_mean_mag, phot_variable_flag, "
+        "in_qso_candidates, in_galaxy_candidates, "
+        f"DISTANCE(POINT('ICRS', ra, dec), POINT('ICRS', {ra}, {dec})) AS sep_deg "
+        "FROM gaiadr3.gaia_source "
+        f"WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra}, {dec}, {6.0 / 3600.0})) "
+        "ORDER BY sep_deg"
+    )
+    gdf = tap_csv(GAIA_URLS, adql_gaia, timeout=40)
+    if gdf is None:
+        return "FAILED", "GAIA_UNREACHABLE", "N/A"
+
+    sky_clean = "CLEAN_ISOLATED"
+    if len(gdf) > 0 and "sep_deg" in gdf.columns:
+        gdf["sep_as"] = pd.to_numeric(gdf["sep_deg"], errors="coerce") * 3600.0
+        near = gdf[gdf["sep_as"] <= 2.0]
+        n_far = int(len(gdf) - len(near))
+        if len(near) > 0:
+            top = near.iloc[0]
+            if (tokens & VAR_TOKENS) and str(top.get("phot_variable_flag", "")).upper() == "VARIABLE":
+                return "KNOWN", "KNOWN_GAIA_VARI", "N/A"
+            if any(t in cat for t in AGN_TOKENS) and not transient and truthy(top.get("in_qso_candidates", False)):
+                return "KNOWN", "KNOWN_GAIA_QSO", "N/A"
+            if ("DROPOUT" in cat or "HIGH_Z" in cat) and top["sep_as"] <= 1.5:
+                return "KNOWN", "GAIA_STAR_AT_POSITION", "N/A"
+        if n_far > 0:
+            sky_clean = f"NEIGHBOR_WARNING({n_far}_stars)"
+
+    # --- doplnkove (mekke) kontroly: VSX pre premenne, TOI pre tranzity ---
+    notes = []
+    if SOFT_CHECKS and not transient:
+        if tokens & VAR_TOKENS:
+            v = soft_vsx(ra, dec)
+            time.sleep(REQUEST_PAUSE)
+            if v:
+                return "KNOWN", f"KNOWN_VSX:{v}", "N/A"
+            notes.append("VSX_OK" if v is not None else "VSX_SKIPPED")
+        if "TRANSIT" in cat or "EXOPLANET" in cat:
+            t = soft_toi(ra, dec)
+            time.sleep(REQUEST_PAUSE)
+            if t:
+                return "KNOWN", f"KNOWN_{t}", "N/A"
+            notes.append("TOI_OK" if t is not None else "TOI_SKIPPED")
+
+    reason = "VERIFIED_NEW_UNCATALOGED" + (f"[{','.join(notes)}]" if notes else "")
+    return "NEW", reason, sky_clean
+
+
+# ----------------------------------------------------------------------
+# Cache (s expiraciou)
+# ----------------------------------------------------------------------
+def load_cache():
+    if not CACHE_CSV.exists():
+        return {}
+    try:
+        cdf = pd.read_csv(CACHE_CSV, dtype=str).fillna("")
+    except Exception:
+        return {}
+    if not {"cache_key", "state", "reason", "sky_clean", "checked_utc"} <= set(cdf.columns):
+        return {}   # stary format cache -> znovu overit
+    cutoff = datetime.now(timezone.utc) - timedelta(days=CACHE_TTL_DAYS)
+    out = {}
+    for r in cdf.to_dict("records"):
+        try:
+            ts = datetime.fromisoformat(r["checked_utc"])
+        except ValueError:
+            continue
+        if ts >= cutoff and r["state"] in ("NEW", "KNOWN"):
+            out[r["cache_key"]] = r
+    return out
+
+
+def save_cache(cache):
+    if not cache:
+        return
+    tmp = CACHE_CSV.with_suffix(".tmp")
+    pd.DataFrame(list(cache.values())).to_csv(tmp, index=False)
+    tmp.replace(CACHE_CSV)
+
+
+# ----------------------------------------------------------------------
+# Nacitanie VSETKYCH vstupov (aj KNOWN, SIMBAD_MATCH, RAW, TEST ...)
+# ----------------------------------------------------------------------
+def _pick(cols_lower, aliases):
+    for a in aliases:
+        if a in cols_lower:
+            return cols_lower[a]
+    return None
+
+
+def infer_label(rel):
+    r = "/" + rel.upper().replace("\\", "/")
+    name = r.rsplit("/", 1)[-1]
+    if "/KNOWN/" in r:
+        return "KNOWN"
+    if "NO_SIMBAD" in r:
+        return "NO_SIMBAD"
+    if "SIMBAD_MATCH" in r:
+        return "SIMBAD_MATCH"
+    if name.startswith("TEST_"):
+        return "TEST"
+    if name.startswith("RAW_"):
+        return "RAW"
+    return "UNLABELED"
+
+
+def infer_category_from_name(stem):
+    s = stem.upper()
+    if "QSO" in s:
+        return "AGN_OR_QUASAR_CANDIDATE"
+    if "SSO" in s:
+        return "ZTF_MOVING_OBJECT_CANDIDATE"
+    if "FINK" in s or "ZTF" in s:
+        return "ZTF_TRANSIENT_CANDIDATE"
+    if "TESS" in s or "TLS" in s:
+        return "TRANSIT_OR_EB"
+    if "GAIA" in s:
+        return "GAIA_ANOMALY"
+    if "JWST" in s:
+        return "ULTRA_HIGH_Z_OR_DUSTY_AGN"
+    return "UNKNOWN"
+
+
+def parse_coords(ra_s, dec_s):
+    ra = pd.to_numeric(ra_s, errors="coerce")
+    dec = pd.to_numeric(dec_s, errors="coerce")
+    if ra.notna().mean() < 0.5:                  # mozno sexagezimalne (hh:mm:ss)
+        try:
+            sc = SkyCoord(ra_s.astype(str).values, dec_s.astype(str).values, unit=(u.hourangle, u.deg))
+            ra = pd.Series(sc.ra.deg, index=ra_s.index)
+            dec = pd.Series(sc.dec.deg, index=ra_s.index)
+        except Exception:
+            pass
+    return ra, dec
+
+
+def read_inputs():
+    frames, inventory = [], []
+    for csv_path in sorted(BASE_DIR.rglob("*.csv")):
+        rel = csv_path.relative_to(BASE_DIR).as_posix()
+        if PLOTS_DIR.name in csv_path.parts or OUTPUT_NAME_RE.match(csv_path.name) \
+                or EXTRA_EXCLUDE.search(rel):
+            continue
+        inv = {"file": rel, "label": infer_label(rel), "rows": 0, "valid_rows": 0,
+               "ra_col": "", "dec_col": "", "id_col": "", "cat_col": "", "status": ""}
+        try:
+            df = pd.read_csv(csv_path, on_bad_lines="skip", low_memory=False)
+        except Exception as e:
+            inv["status"] = f"READ_ERROR:{str(e)[:60]}"
+            inventory.append(inv)
+            continue
+        inv["rows"] = len(df)
+        if len(df) == 0:
+            inv["status"] = "EMPTY"
+            inventory.append(inv)
+            continue
+        low = {c.lower().strip(): c for c in df.columns}
+        ra_col, dec_col = _pick(low, RA_ALIASES), _pick(low, DEC_ALIASES)
+        id_col, cat_col = _pick(low, ID_ALIASES), _pick(low, CAT_ALIASES)
+        inv.update(ra_col=ra_col or "", dec_col=dec_col or "", id_col=id_col or "", cat_col=cat_col or "")
+        if not ra_col or not dec_col:
+            inv["status"] = "NO_COORDINATES"
+            inventory.append(inv)
+            continue
+
+        out = df.copy()
+        out["ra_deg"], out["dec_deg"] = parse_coords(df[ra_col], df[dec_col])
+        out = out.dropna(subset=["ra_deg", "dec_deg"])
+        out = out[(out["dec_deg"].abs() <= 90) & out["ra_deg"].between(-0.001, 360.001)]
+        if len(out) == 0:
+            inv["status"] = "NO_VALID_COORDINATES"
+            inventory.append(inv)
+            continue
+
+        out["object_id"] = (
+            df.loc[out.index, id_col].astype(str).str.strip() if id_col
+            else [f"{csv_path.stem}_{i}" for i in out.index]
+        )
+        fallback = infer_category_from_name(csv_path.stem)
+        if cat_col:
+            cat = df.loc[out.index, cat_col].astype(str).str.upper().str.strip().str.replace(r"\s+", "_", regex=True)
+            cat = cat.where(~cat.isin(["", "NAN", "NONE"]), fallback)
+        else:
+            cat = pd.Series(fallback, index=out.index)
+        sso_cols = [c for c in SSO_COLS if c in low]
+        if sso_cols:      # radky s dynamikou drahy/rychlostou su pohybliive objekty
+            hint = df.loc[out.index, [low[c] for c in sso_cols]].notna().any(axis=1)
+            cat = cat.where(~(hint & ~cat.apply(is_sso)), "ZTF_MOVING_OBJECT_CANDIDATE")
+        out["category"] = cat
+        if "source_mission" not in out.columns:
+            out["source_mission"] = csv_path.stem.split("_")[0]
+        if "metrics" not in out.columns:
+            out["metrics"] = ""
+        out["metrics"] = out["metrics"].fillna("").astype(str)
+        out["source_file"] = csv_path.name
+        out["source_location"] = rel
+        out["original_label"] = inv["label"]
+        out = out[~out["category"].isin(EXCLUDED_CATEGORIES)]
+        inv["valid_rows"] = len(out)
+        inv["status"] = "OK"
+        inventory.append(inv)
+        frames.append(out)
+
+    if inventory:
+        pd.DataFrame(inventory).to_csv(INVENTORY_CSV, index=False)
+        bad = [i for i in inventory if i["status"] != "OK"]
+        log(f"Inventar: {len(inventory)} CSV suborov, {len(inventory) - len(bad)} nacitanych, "
+            f"{len(bad)} preskocenych (pozri {INVENTORY_CSV.name})")
+    if not frames:
+        return pd.DataFrame()
+    return pd.concat(frames, ignore_index=True)
+
+
+def _join(a, b):
+    return ";".join(sorted(set(str(a).split(";")) | set(str(b).split(";"))))
+
+
+def dedupe(df):
+    """ID duplikaty (aj medzi suborami/priecinkami) + polohove (2") pre nepohybliive objekty.
+    Zachova zoznam vsetkych suborov a povodnych oznaceni, v ktorych sa objekt vyskytol."""
+    df = df.copy()
+    df["is_sso"] = [is_sso(c, f, m) for c, f, m in
+                    zip(df["category"], df["source_file"], df["source_mission"])]
+    df["_key"] = np.where(
+        df["is_sso"], df["object_id"],
+        df["object_id"] + "|" + df["ra_deg"].round(3).astype(str) + "|" + df["dec_deg"].round(3).astype(str),
+    )
+    locs, labs = {}, {}
+    for k, loc, lab in zip(df["_key"], df["source_location"], df["original_label"]):
+        locs.setdefault(k, set()).add(loc)
+        labs.setdefault(k, set()).add(lab)
+    df = df.drop_duplicates("_key").reset_index(drop=True)
+    df["source_locations"] = [";".join(sorted(locs[k])) for k in df["_key"]]
+    df["original_labels"] = [";".join(sorted(labs[k])) for k in df["_key"]]
+    df["also_flagged_as"] = ""
+
+    sso = df[df["is_sso"]]
+    fixed = df[~df["is_sso"]].copy()
+    if len(fixed) > 1:
+        fixed["_rank"] = fixed["category"].map(CATEGORY_PRIORITY).fillna(50)
+        fixed = fixed.sort_values("_rank", kind="stable").reset_index(drop=True)
+        sc = SkyCoord(fixed["ra_deg"].values * u.deg, fixed["dec_deg"].values * u.deg)
+        i1, i2, _, _ = sc.search_around_sky(sc, 2.0 * u.arcsec)
+        drop, also = set(), {}
+        for a, b in zip(i1, i2):
+            a, b = int(a), int(b)
+            if a < b and b not in drop and a not in drop:
+                drop.add(b)
+                also.setdefault(a, set()).add(str(fixed.at[b, "category"]))
+                fixed.at[a, "source_locations"] = _join(fixed.at[a, "source_locations"], fixed.at[b, "source_locations"])
+                fixed.at[a, "original_labels"] = _join(fixed.at[a, "original_labels"], fixed.at[b, "original_labels"])
+        for a, cats in also.items():
+            fixed.at[a, "also_flagged_as"] = ";".join(sorted(cats - {str(fixed.at[a, "category"])}))
+        fixed = fixed.drop(index=list(drop)).drop(columns=["_rank"]).reset_index(drop=True)
+    return pd.concat([sso, fixed], ignore_index=True).drop(columns=["_key"])
+
+
+def reclassify(original_labels, verdict):
+    labs = set(str(original_labels).split(";"))
+    said_known = bool(labs & {"KNOWN", "SIMBAD_MATCH"})
+    said_new = "NO_SIMBAD" in labs
+    if verdict == "NEW":
+        if said_known and said_new:
+            return "LABEL_CONFLICT_NOW_NEW"
+        return "PROMOTED_TO_NEW" if said_known else "CONFIRMED_NEW"
+    if verdict == "KNOWN":
+        if said_known and said_new:
+            return "LABEL_CONFLICT_NOW_KNOWN"
+        return "DEMOTED_TO_KNOWN" if said_new else "CONFIRMED_KNOWN"
+    return "PENDING"
+
+
+def load_and_verify_all():
+    empty = pd.DataFrame()
+    combined = read_inputs()
+    if len(combined) == 0:
+        return empty, empty, empty, empty
+    n_raw = len(combined)
+    combined = dedupe(combined)
+    log(f"Vstup: {n_raw} riadkov -> {len(combined)} unikatnych objektov po deduplikacii")
+
+    # najdolezitejsie kategorie sa overuju prve (zvysok pri vycerpani limitu pocka na dalsi beh)
+    combined["_prio"] = combined["category"].map(CATEGORY_PRIORITY).fillna(50)
+    combined = combined.sort_values("_prio", kind="stable").drop(columns=["_prio"]).reset_index(drop=True)
+
+    cache = load_cache()
+    deadline = time.time() + BUDGET_MIN * 60.0
+    verified, known_log, pending, report = [], [], [], []
+    newly, fails_in_row, aborted = 0, 0, False
+    now_iso = lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    def add_report(rec, verdict, reason):
+        report.append({
+            "object_id": rec["object_id"], "category": rec["category"],
+            "ra_deg": rec["ra_deg"], "dec_deg": rec["dec_deg"],
+            "original_labels": rec["original_labels"], "source_locations": rec["source_locations"],
+            "verdict": verdict, "reason": reason,
+            "reclassification": reclassify(rec["original_labels"], verdict),
+        })
+
+    for rec in combined.to_dict("records"):
+        ra, dec = float(rec["ra_deg"]), float(rec["dec_deg"])
+        cat, oid = str(rec["category"]), str(rec["object_id"])
+        ckey = f"{oid}_{ra:.4f}_{dec:.4f}"
+
+        if ckey in cache:
+            res = cache[ckey]
+            state, reason, sky = res["state"], res["reason"], res["sky_clean"]
+        else:
+            if aborted or time.time() > deadline:
+                why = "SERVICE_DOWN" if aborted else "BUDGET_EXHAUSTED"
+                pending.append({**rec, "pending_reason": why})
+                add_report(rec, "PENDING", why)
+                continue
+            state, reason, sky = verify_single_object(
+                ra, dec, cat, oid, rec.get("source_file", ""), rec.get("source_mission", "")
+            )
+            if state == "FAILED":
+                pending.append({**rec, "pending_reason": reason})
+                add_report(rec, "PENDING", reason)
+                fails_in_row += 1
+                if fails_in_row >= MAX_CONSECUTIVE_FAILS:
+                    log(f"!!! {MAX_CONSECUTIVE_FAILS} zlyhani za sebou - koncim online overovanie")
+                    aborted = True
+                time.sleep(1.0)
+                continue
+            fails_in_row = 0
+            cache[ckey] = {"cache_key": ckey, "state": state, "reason": reason,
+                           "sky_clean": sky, "checked_utc": now_iso()}
+            newly += 1
+            time.sleep(REQUEST_PAUSE)
+            if newly % 25 == 0:
+                save_cache(cache)
+
+        if reason == "SSO_ZTF_NOT_RECHECKED" and \
+                set(str(rec["original_labels"]).split(";")) & {"KNOWN", "SIMBAD_MATCH"}:
+            # chyba cas pozorovania -> nemozno overit; povodne zaradenie ako znamy sa necha (konzervativne)
+            state, reason = "KNOWN", "KEPT_ORIGINAL_KNOWN_NOT_RECHECKABLE"
+        rc = reclassify(rec["original_labels"], state)
+        add_report(rec, state, reason)
+        if state == "NEW":
+            rec = dict(rec)
+            rec["verification_status"] = reason
+            rec["sky_cleanliness"] = sky
+            rec["reclassification"] = rc
+            verified.append(rec)
+        else:
+            known_log.append({"object_id": oid, "category": cat, "ra_deg": ra, "dec_deg": dec,
+                              "reject_reason": reason, "original_labels": rec["original_labels"],
+                              "source_locations": rec["source_locations"], "reclassification": rc})
+
+    save_cache(cache)
+    log(f"=== OVERENIE: {len(verified)} NOVYCH | {len(known_log)} ZNAMYCH | "
+        f"{len(pending)} NEOVERENYCH | {newly} novych dotazov ===")
+    return pd.DataFrame(verified), pd.DataFrame(known_log), pd.DataFrame(pending), pd.DataFrame(report)
+
+
+# ----------------------------------------------------------------------
+# Priznaky
+# ----------------------------------------------------------------------
+NUM = r"(-?[0-9]+\.?[0-9]*)"
+METRIC_PATTERNS = {
+    "m_ruwe": rf"RUWE[=:\s]+{NUM}",
+    "m_vt": rf"Vt[=:\s]+{NUM}",
+    "m_depth": rf"(?:depth|hlbka)[=:\s]+{NUM}",
+    "m_lspow": rf"(?:LSpow|power)[=:\s]+{NUM}",
+    "m_period": rf"(?:\bP|period)[=:\s]+{NUM}",
+    "m_rverr": rf"(?:rv_err|RV_err)[=:\s]+{NUM}",
+    "m_drop": rf"(?:drop_or_red|color|W1-W2|z-W1)[=:\s]+{NUM}",
+    "m_ecc": rf"\be[=:\s]+{NUM}",
+    "m_ndet": rf"ndet[=:\s]+{NUM}",
+    "m_speed": rf"speed[=:\s]+{NUM}",
+}
+PAIRS = [("ruwe", "m_ruwe"), ("vt_km_s", "m_vt"), ("depth_pct", "m_depth"),
+         ("ls_power", "m_lspow"), ("period_days", "m_period"), ("eccentricity", "m_ecc"),
+         ("speed_arcsec_hr", "m_speed"), ("color_index", "m_drop")]
+NUM_COLS = ["mag", "mag_ab", "period_days", "depth_pct", "ls_power", "ruwe", "vt_km_s",
+            "eccentricity", "inclination_deg", "color_index", "speed_arcsec_hr"]
+LOG_COLS = ["ruwe", "vt_km_s", "ls_power", "period_days", "speed_arcsec_hr",
+            "depth_pct", "m_rverr", "m_ndet"]
+
+
+def build_features(df):
+    """Ciselne priznaky BEZ polohy (RA/Dec by z 'neobvykleho miesta na oblohe' robili falosne anomalie)."""
+    feats = pd.DataFrame(index=df.index)
+    for col in NUM_COLS:
+        feats[col] = pd.to_numeric(df[col], errors="coerce") if col in df.columns else np.nan
+
+    ms = df["metrics"].fillna("").astype(str)
+    ext = {k: pd.to_numeric(ms.str.extract(p, expand=False), errors="coerce")
+           for k, p in METRIC_PATTERNS.items()}
+    for base, m in PAIRS:
+        feats[base] = feats[base].fillna(ext[m])
+    feats["m_rverr"] = ext["m_rverr"]
+    feats["m_ndet"] = ext["m_ndet"]
+    feats["mag"] = feats["mag"].fillna(feats["mag_ab"])
+    feats = feats.drop(columns=["mag_ab"])
+
+    for c in LOG_COLS:
+        if c in feats:
+            feats[c] = np.sign(feats[c]) * np.log1p(np.abs(feats[c]))
+
+    cats = df["category"]
+    for c in feats.columns:
+        gm = feats.groupby(cats)[c].transform("median")
+        feats[c] = feats[c].fillna(gm).fillna(feats[c].median()).fillna(0.0)
+
+    keep = [c for c in feats.columns if feats[c].nunique() > 1]
+    if not keep:
+        feats = pd.DataFrame({"bias": np.zeros(len(df))}, index=df.index)
+        return feats
+    return feats[keep]
+
+
+# ----------------------------------------------------------------------
+# Beta-VAE
+# ----------------------------------------------------------------------
+class BetaVAE(nn.Module):
+    def __init__(self, input_dim, latent_dim=8):
+        super().__init__()
+        self.encoder = nn.Sequential(
+            nn.Linear(input_dim, 64), nn.LayerNorm(64), nn.SiLU(),
+            nn.Linear(64, 32), nn.LayerNorm(32), nn.SiLU(),
+        )
+        self.fc_mu = nn.Linear(32, latent_dim)
+        self.fc_logvar = nn.Linear(32, latent_dim)
+        self.decoder = nn.Sequential(
+            nn.Linear(latent_dim, 32), nn.LayerNorm(32), nn.SiLU(),
+            nn.Linear(32, 64), nn.LayerNorm(64), nn.SiLU(),
+            nn.Linear(64, input_dim),
+        )
+
+    def encode(self, x):
+        h = self.encoder(x)
+        return self.fc_mu(h), self.fc_logvar(h)
+
+    def forward(self, x):
+        mu, logvar = self.encode(x)
+        z = mu + torch.randn_like(mu) * torch.exp(0.5 * logvar)
+        return self.decoder(z), mu, logvar
+
+
+def train_vae(X, seed, epochs=150, beta_max=0.05):
+    torch.manual_seed(seed)
+    n, d = X.shape
+    latent_dim = int(min(8, max(2, d)))
+    model = BetaVAE(d, latent_dim)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
+    loader = DataLoader(TensorDataset(torch.from_numpy(X)), batch_size=min(64, n), shuffle=True)
+    warm = max(1, int(0.3 * epochs))
+
+    model.train()
+    for ep in range(epochs):
+        beta = beta_max * min(1.0, ep / warm)      # KL warm-up
+        for (xb,) in loader:
+            opt.zero_grad()
+            recon, mu, logvar = model(xb)
+            rec = nn.functional.mse_loss(recon, xb)
+            kl = -0.5 * torch.mean(1 + logvar - mu.pow(2) - logvar.exp())
+            (rec + beta * kl).backward()
+            opt.step()
+
+    model.eval()
+    with torch.no_grad():
+        xt = torch.from_numpy(X)
+        mu, _ = model.encode(xt)
+        recon = model.decoder(mu)                    # deterministicky (z = mu)
+        err = torch.mean((recon - xt) ** 2, dim=1).numpy()
+    return err, mu.numpy()
+
+
+def pct_rank(a):
+    return pd.Series(a).rank(pct=True).values * 100.0
+
+
+def group_pct(values, cats, min_size=5):
+    """Percentil v ramci kategorie; male kategorie (<min_size) sa radia globalne."""
+    s = pd.Series(np.asarray(values, dtype=float))
+    c = pd.Series(np.asarray(cats))
+    g = s.groupby(c).rank(pct=True)
+    glob = s.rank(pct=True)
+    size = c.map(c.value_counts())
+    return np.where(size >= min_size, g, glob) * 100.0
+
+
+def robust_z(values, cats, min_size=8):
+    n, d = values.shape
+    cats = np.asarray(cats)
+    g_med = np.median(values, axis=0)
+    g_mad = np.median(np.abs(values - g_med), axis=0) * 1.4826
+    g_std = values.std(axis=0)
+    floor = 0.1 * g_std + 1e-9
+    z = np.zeros((n, d))
+    for cat in np.unique(cats):
+        idx = cats == cat
+        if idx.sum() >= min_size:
+            med = np.median(values[idx], axis=0)
+            mad = np.median(np.abs(values[idx] - med), axis=0) * 1.4826
+        else:
+            med, mad = g_med, g_mad
+        scale = np.maximum(np.where(mad < 1e-9, g_std, mad), floor)
+        z[idx] = np.abs(values[idx] - med) / scale
+    return np.clip(z, 0, 10)
+
+
+def run_ranking(df):
+    df = df.reset_index(drop=True)
+    feats = build_features(df)
+    X = np.clip(RobustScaler().fit_transform(feats.values), -10.0, 10.0).astype(np.float32)
+    n, d = X.shape
+    cats = df["category"].values
+
+    if n >= 12 and d >= 2:
+        errs, latent = [], None
+        for seed in (42, 7, 123):
+            e, mu = train_vae(X, seed)
+            errs.append(pct_rank(e))
+            if latent is None:
+                latent = mu
+        vae_score = np.mean(errs, axis=0)
+        iso_lat = -IsolationForest(n_estimators=300, random_state=42).fit(latent).score_samples(latent)
+        iso_x = -IsolationForest(n_estimators=300, random_state=42).fit(X).score_samples(X)
+        iso_score = 0.5 * pct_rank(iso_lat) + 0.5 * pct_rank(iso_x)
+    else:
+        vae_score = pct_rank(np.linalg.norm(X, axis=1))
+        iso_score = vae_score.copy()
+        latent = X[:, : min(8, d)]
+        if latent.shape[1] < 2:
+            latent = np.hstack([latent, np.zeros((n, 2 - latent.shape[1]))])
+
+    z = robust_z(feats.values, cats)
+    top2 = np.sort(z, axis=1)[:, -2:].mean(axis=1) if d >= 2 else z[:, 0]
+    driver = np.array(feats.columns)[z.argmax(axis=1)]
+
+    comp = (0.35 * group_pct(vae_score, cats)
+            + 0.30 * group_pct(iso_score, cats)
+            + 0.35 * group_pct(top2, cats))
+
+    sky = df["sky_cleanliness"].astype(str)
+    clean_bonus = np.where(sky == "CLEAN_ISOLATED", 4.0, np.where(sky.str.startswith("NEIGHBOR"), -5.0, 0.0))
+    visibility = np.where(df["dec_deg"] > OBS_DEC_MIN, 2.0, 0.0)
+    single_det = np.where(df["metrics"].astype(str).str.contains(r"ndet=1(?![0-9])", regex=True), -8.0, 0.0)
+    unchecked = np.where(df["verification_status"].astype(str).str.contains("NOT_RECHECKED"), -3.0, 0.0)
+
+    df["neural_quality_score"] = np.clip(comp + clean_bonus + visibility + single_det + unchecked, 1.0, 99.9).round(2)
+    df["anomaly_driver"] = driver
+    df["category_rank"] = df["category"].map(CATEGORY_PRIORITY).fillna(50).astype(int)
+    df["_pos"] = np.arange(n)
+
+    out = df.sort_values(["category_rank", "neural_quality_score"], ascending=[True, False]).reset_index(drop=True)
+    latent_sorted = latent[out["_pos"].values]       # zarovnane so zoradenym DataFrame
+    out = out.drop(columns=["_pos"])
+    out.insert(0, "global_rank", np.arange(1, len(out) + 1))
+    out["ranked_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return out, latent_sorted
+
+
+# ----------------------------------------------------------------------
+# Grafy
+# ----------------------------------------------------------------------
+def safe_plot(fn):
+    def wrapper(*a, **k):
+        try:
+            fn(*a, **k)
+        except Exception as e:
+            log(f"[graf {fn.__name__} zlyhal] {e}")
+            plt.close("all")
+    return wrapper
+
+
+@safe_plot
+def plot_sky(df):
+    fig = plt.figure(figsize=(13, 6.5), dpi=300)
+    ax = fig.add_subplot(111, projection="mollweide")
+    ax.grid(True, color="#444444", linestyle="--", linewidth=0.6)
+    ticks = list(range(-150, 151, 30))
+    ax.set_xticklabels([f"{int(((-t) % 360) / 15)}h" for t in ticks], fontsize=8)
+
+    top = df["category"].value_counts().head(12).index.tolist()
+    cmap = plt.cm.tab20(np.linspace(0, 1, 20))
+    for i, cat in enumerate(top):
+        sub = df[df["category"] == cat]
+        ra = np.where(sub["ra_deg"] > 180, sub["ra_deg"] - 360, sub["ra_deg"])
+        ax.scatter(-np.radians(ra), np.radians(sub["dec_deg"]),
+                   s=14 + 0.35 * sub["neural_quality_score"], alpha=0.85,
+                   color=cmap[i], label=f"{cat} ({len(sub)})")
+    rest = df[~df["category"].isin(top)]
+    if len(rest):
+        ra = np.where(rest["ra_deg"] > 180, rest["ra_deg"] - 360, rest["ra_deg"])
+        ax.scatter(-np.radians(ra), np.radians(rest["dec_deg"]), s=12, alpha=0.6,
+                   color="#888888", label=f"ostatne ({len(rest)})")
+    ax.set_title(f"All-Sky Verified Uncataloged Candidates (N = {len(df)})", fontsize=13, fontweight="bold", pad=18)
+    ax.legend(loc="lower center", bbox_to_anchor=(0.5, -0.30), ncol=3, fontsize=8)
+    fig.savefig(PLOTS_DIR / "01_all_sky_mollweide.png", dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+
+@safe_plot
+def plot_latent(df, latent):
+    if latent.shape[1] < 2 or len(df) < 3:
+        return
+    z2 = PCA(n_components=2).fit_transform(latent)
+    fig, ax = plt.subplots(figsize=(9, 6), dpi=300)
+    sc = ax.scatter(z2[:, 0], z2[:, 1], c=df["neural_quality_score"], cmap="plasma", s=35, alpha=0.85)
+    plt.colorbar(sc, label="Neural Quality Score")
+    best = df["neural_quality_score"].nlargest(10).index
+    for rank, i in enumerate(best, 1):
+        ax.annotate(f"#{rank}", (z2[i, 0], z2[i, 1]), fontsize=8, color="white",
+                    xytext=(4, 4), textcoords="offset points")
+    ax.set_title("Beta-VAE Latent Space (PCA) & Top 10 by Score", fontweight="bold")
+    ax.set_xlabel("Latent PC1")
+    ax.set_ylabel("Latent PC2")
+    ax.grid(alpha=0.2)
+    fig.savefig(PLOTS_DIR / "02_latent_space_pca.png", dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+
+@safe_plot
+def plot_categories(df):
+    cs = (df.groupby("category")
+          .agg(count=("object_id", "count"), mean_score=("neural_quality_score", "mean"),
+               rank=("category_rank", "first"))
+          .sort_values(["rank", "mean_score"], ascending=[True, False]))
+    y = np.arange(len(cs))
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(14, max(4.5, 0.4 * len(cs) + 2)), dpi=300, sharey=True)
+    a1.barh(y, cs["count"], color="#00d4ff")
+    a1.set_yticks(y)
+    a1.set_yticklabels(cs.index, fontsize=9)
+    a1.invert_yaxis()
+    a1.set_xlabel("Overene nove kandidaty")
+    a1.set_title("Pocty podla kategorie", fontweight="bold")
+    a2.barh(y, cs["mean_score"], color="#ff9f1c")
+    a2.set_xlim(0, 105)
+    a2.set_xlabel("Priemerne skore")
+    a2.set_title("Kvalita detekcie", fontweight="bold")
+    fig.tight_layout()
+    fig.savefig(PLOTS_DIR / "03_category_quality_distribution.png", dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+
+@safe_plot
+def plot_missions(df):
+    mc = df["source_mission"].astype(str).value_counts().head(10)
+    fig, ax = plt.subplots(figsize=(8, 5), dpi=300)
+    bars = ax.bar(mc.index, mc.values, color="#2ec4b6")
+    ax.set_ylabel("Pocet overenych kandidatov")
+    ax.set_title("Multi-Mission Synergy", fontweight="bold")
+    plt.setp(ax.get_xticklabels(), rotation=30, ha="right", fontsize=9)
+    for b in bars:
+        ax.text(b.get_x() + b.get_width() / 2.0, b.get_height() + 0.2, f"{int(b.get_height())}",
+                ha="center", va="bottom", fontsize=9)
+    fig.savefig(PLOTS_DIR / "04_multi_mission_synergy.png", dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+
+@safe_plot
+def plot_top(df):
+    top = df.nsmallest(TOP_N, "global_rank")
+    labels = [f"#{r} {c[:26]} | {o[:22]}" for r, c, o in zip(top["global_rank"], top["category"], top["object_id"])]
+    fig, ax = plt.subplots(figsize=(10, max(4, 0.32 * len(top) + 1.5)), dpi=300)
+    ax.barh(np.arange(len(top)), top["neural_quality_score"], color="#e71d36")
+    ax.set_yticks(np.arange(len(top)))
+    ax.set_yticklabels(labels, fontsize=7.5)
+    ax.invert_yaxis()
+    ax.set_xlim(0, 105)
+    ax.set_xlabel("Neural Quality Score")
+    ax.set_title(f"Top {len(top)} kandidatov v zebricku", fontweight="bold")
+    fig.tight_layout()
+    fig.savefig(PLOTS_DIR / "05_top_ranking.png", dpi=300, bbox_inches="tight")
+    plt.close(fig)
+
+
+# ----------------------------------------------------------------------
+# Vystupy
+# ----------------------------------------------------------------------
+def write_summary(df, report, n_known, n_pending):
+    lines = [
+        "# Neural Ranker - suhrn",
+        "",
+        f"- Aktualizovane: {datetime.now(timezone.utc).isoformat(timespec='seconds')}",
+        f"- Overene nove kandidaty: **{len(df)}**",
+        f"- Vyradene ako zname: {n_known}",
+        f"- Neoverene (cakaju na dalsi beh): {n_pending}",
+        "",
+    ]
+    if len(report):
+        rc = report["reclassification"].value_counts()
+        lines += ["## Prehodnotenie podla povodneho zaradenia", "",
+                  "| zmena | pocet | vyznam |", "|---|---|---|"]
+        meaning = {
+            "CONFIRMED_NEW": "zaradene ako nove a overenie to potvrdilo",
+            "CONFIRMED_KNOWN": "zaradene ako zname a overenie to potvrdilo",
+            "PROMOTED_TO_NEW": "bolo v KNOWN/SIMBAD_MATCH, ale overenie nenaslo nic -> skontrolovat",
+            "DEMOTED_TO_KNOWN": "bolo v NO_SIMBAD, ale existuje v katalogoch -> nie je objav",
+            "LABEL_CONFLICT_NOW_NEW": "ten isty objekt bol v KNOWN aj NO_SIMBAD; teraz vychadza ako novy",
+            "LABEL_CONFLICT_NOW_KNOWN": "ten isty objekt bol v KNOWN aj NO_SIMBAD; teraz vychadza ako znamy",
+            "PENDING": "zatial neoverene",
+        }
+        for k, v in rc.items():
+            lines.append(f"| {k} | {v} | {meaning.get(k, '')} |")
+        lines.append("")
+    lines += [
+        f"## Top {TOP_N}",
+        "",
+        "| # | kategoria | skore | object_id | RA | Dec | overenie | povodne | hlavny priznak |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for _, r in df.nsmallest(TOP_N, "global_rank").iterrows():
+        lines.append(
+            f"| {r['global_rank']} | {r['category']} | {r['neural_quality_score']} | {r['object_id']} | "
+            f"{r['ra_deg']:.4f} | {r['dec_deg']:.4f} | {r['verification_status']} | "
+            f"{r.get('original_labels', '')} | {r['anomaly_driver']} |"
+        )
+    lines += ["", "Pozn.: 'overene nove' znamena len, ze objekt nie je v SIMBAD/Gaia/SBDB/VSX/TOI. "
+                  "Nie je to potvrdenie objavu - treba overit v literature (a pri transientoch v TNS) "
+                  "a pozorovanim."]
+    text = "\n".join(lines) + "\n"
+    SUMMARY_MD.write_text(text, encoding="utf-8")
+    gh = os.getenv("GITHUB_STEP_SUMMARY")
+    if gh:
+        with open(gh, "a", encoding="utf-8") as f:
+            f.write(text)
+
+
+def main():
+    t0 = time.time()
+    df_verified, df_known, df_pending, df_report = load_and_verify_all()
+
+    if len(df_report):
+        df_report.to_csv(RECLASS_CSV, index=False)
+    if len(df_known):
+        df_known.to_csv(REJECTED_CSV, index=False)
+    if len(df_pending):
+        df_pending.to_csv(PENDING_CSV, index=False)
+    elif PENDING_CSV.exists():
+        PENDING_CSV.unlink()
+
+    if len(df_verified) == 0:
+        log("Zatial ziadne overene nove riadky.")
+        return
+
+    ranked, latent = run_ranking(df_verified)
+    priority = ["global_rank", "category", "neural_quality_score", "anomaly_driver", "sky_cleanliness",
+                "verification_status", "reclassification", "original_labels", "source_locations",
+                "also_flagged_as", "source_mission", "object_id", "ra_deg", "dec_deg", "metrics",
+                "source_file", "ranked_utc"]
+    drop_cols = ("category_rank", "is_sso", "source_location", "original_label")
+    other = [c for c in ranked.columns if c not in priority and c not in drop_cols]
+    final = ranked[[c for c in priority if c in ranked.columns] + other]
+    final.to_csv(MASTER_CSV, index=False)
+
+    plt.style.use("dark_background")
+    plot_sky(ranked)
+    plot_latent(ranked, latent)
+    plot_categories(ranked)
+    plot_missions(ranked)
+    plot_top(ranked)
+    write_summary(ranked, df_report, len(df_known), len(df_pending))
+    log(f"Hotovo za {time.time() - t0:.0f} s: {len(final)} overenych kandidatov -> {MASTER_CSV}")
+
+
+if __name__ == "__main__":
+    main()
