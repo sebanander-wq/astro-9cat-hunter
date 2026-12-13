@@ -5,7 +5,7 @@ on:
     inputs:
       verify_budget_min:
         description: "Max. minut na online overovanie (SIMBAD/Gaia/SBDB)"
-        default: "35"
+        default: "310"
       cache_ttl_days:
         description: "Ako dlho (dni) plati cache overenia"
         default: "14"
@@ -36,7 +36,7 @@ env:
 jobs:
   neural-rank-and-plot:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 350
 
     steps:
       - name: Checkout repository
@@ -78,9 +78,12 @@ jobs:
           pip install numpy pandas scikit-learn matplotlib astropy requests
 
       - name: Run verification, Beta-VAE ranking & 300 DPI plots
+        id: run
         if: steps.inputs.outputs.found == 'true'
         env:
-          VERIFY_BUDGET_MIN: ${{ github.event.inputs.verify_budget_min || '35' }}
+          VERIFY_BUDGET_MIN: ${{ github.event.inputs.verify_budget_min || '310' }}
+          BATCH_SIZE: '150'
+          PARALLEL_BATCHES: '3'
           CACHE_TTL_DAYS: ${{ github.event.inputs.cache_ttl_days || '14' }}
           SOFT_CHECKS: ${{ github.event.inputs.soft_checks || '1' }}
           INPUT_EXCLUDE: ${{ github.event.inputs.input_exclude || '(?!)' }}
@@ -103,7 +106,7 @@ jobs:
           retention-days: 14
 
       - name: Commit results
-        if: success() && steps.inputs.outputs.found == 'true'
+        if: always() && steps.inputs.outputs.found == 'true' && steps.run.outcome != 'skipped'
         env:
           COMMIT_PLOTS_INPUT: ${{ github.event.inputs.commit_plots }}
         run: |
@@ -112,18 +115,28 @@ jobs:
 
           # CSV/MD sa commituju vzdy; PNG len pri rucnom behu alebo 1x denne (00:55 UTC),
           # inak by 300 DPI obrazky zbytocne nafukovali repozitar.
-          paths="OBJEVY/MASTER_NEURAL_RANKED_NO_SIMBAD.csv OBJEVY/.verification_cache.csv OBJEVY/SUMMARY_NEURAL.md OBJEVY/REJECTED_KNOWN.csv OBJEVY/PENDING_CHECK.csv OBJEVY/RECLASSIFICATION_REPORT.csv OBJEVY/INPUT_INVENTORY.csv"
+          # PENDING_CHECK.csv sa NEcommituje (iba artifact) - bol by > 80 MB a hrozil by limit 100 MB.
+          paths="OBJEVY/MASTER_NEURAL_RANKED_NO_SIMBAD.csv OBJEVY/.verification_cache.csv OBJEVY/SUMMARY_NEURAL.md OBJEVY/REJECTED_KNOWN.csv OBJEVY/RECLASSIFICATION_REPORT.csv OBJEVY/INPUT_INVENTORY.csv"
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             [ "$COMMIT_PLOTS_INPUT" != "false" ] && paths="$paths OBJEVY/PLOTS_ZENODO_AMAVET"
           elif [ "$(date -u +%H)" = "00" ]; then
             paths="$paths OBJEVY/PLOTS_ZENODO_AMAVET"
           fi
 
+          # PENDING_CHECK.csv uz nema byt v Gite (odstrani sa z indexu; lokalny subor ostava pre artifact)
+          git rm --cached -q --ignore-unmatch OBJEVY/PENDING_CHECK.csv || true
+
           for p in $paths; do
-            if [ -e "$p" ]; then git add -A -- "$p"; fi
+            if [ -e "$p" ]; then
+              # ochrana pred limitom GitHubu (100 MB na subor): velky subor ide len do artifactu
+              size=$(du -sk "$p" | cut -f1)
+              if [ "$size" -gt 95000 ]; then
+                echo "::warning::$p ma $((size / 1024)) MB - preskakujem commit (je v artifacte)."
+              else
+                git add -A -- "$p"
+              fi
+            fi
           done
-          # smazane subory (napr. PENDING_CHECK.csv po uspesnom overeni)
-          git add -u -- OBJEVY/PENDING_CHECK.csv 2>/dev/null || true
 
           if git diff --staged --quiet; then
             echo "Ziadne zmeny na commit."
