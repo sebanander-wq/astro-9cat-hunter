@@ -48,7 +48,7 @@ jobs:
           n=$(find OBJEVY -type f -name '*.csv' \
                 ! -name 'MASTER_*' ! -name 'REJECTED_*' ! -name 'PENDING_*' \
                 ! -name 'RECLASSIFICATION_*' ! -name 'INPUT_INVENTORY*' ! -name '.*' \
-                ! -path '*PLOTS_*' 2>/dev/null | wc -l)
+                ! -path '*/.*/*' ! -path '*PLOTS_*' 2>/dev/null | wc -l)
           echo "Najdenych vstupnych CSV: $n"
           if [ "$n" -gt 0 ]; then
             echo "found=true" >> "$GITHUB_OUTPUT"
@@ -77,12 +77,21 @@ jobs:
           pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install numpy pandas scikit-learn matplotlib astropy requests
 
+      - name: Configure git (identity for in-script checkpoints)
+        if: steps.inputs.outputs.found == 'true'
+        run: |
+          git config user.name "Neural Ranker Bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
       - name: Run verification, Beta-VAE ranking & 300 DPI plots
         id: run
         if: steps.inputs.outputs.found == 'true'
+        timeout-minutes: 335
         env:
           VERIFY_BUDGET_MIN: ${{ github.event.inputs.verify_budget_min || '310' }}
           BATCH_SIZE: '150'
+          CHECKPOINT_EVERY: '15000'
+          GIT_CHECKPOINT: '1'
           PARALLEL_BATCHES: '3'
           CACHE_TTL_DAYS: ${{ github.event.inputs.cache_ttl_days || '14' }}
           SOFT_CHECKS: ${{ github.event.inputs.soft_checks || '1' }}
@@ -101,8 +110,11 @@ jobs:
             OBJEVY/PENDING_CHECK.csv
             OBJEVY/RECLASSIFICATION_REPORT.csv
             OBJEVY/INPUT_INVENTORY.csv
+            OBJEVY/.verification_failed.csv
+            OBJEVY/.cache_parts/
             OBJEVY/PLOTS_ZENODO_AMAVET/
           if-no-files-found: ignore
+          include-hidden-files: true
           retention-days: 14
 
       - name: Commit results
@@ -116,7 +128,7 @@ jobs:
           # CSV/MD sa commituju vzdy; PNG len pri rucnom behu alebo 1x denne (00:55 UTC),
           # inak by 300 DPI obrazky zbytocne nafukovali repozitar.
           # PENDING_CHECK.csv sa NEcommituje (iba artifact) - bol by > 80 MB a hrozil by limit 100 MB.
-          paths="OBJEVY/MASTER_NEURAL_RANKED_NO_SIMBAD.csv OBJEVY/.verification_cache.csv OBJEVY/SUMMARY_NEURAL.md OBJEVY/REJECTED_KNOWN.csv OBJEVY/RECLASSIFICATION_REPORT.csv OBJEVY/INPUT_INVENTORY.csv"
+          paths="OBJEVY/MASTER_NEURAL_RANKED_NO_SIMBAD.csv OBJEVY/.verification_cache.csv OBJEVY/.cache_parts OBJEVY/.verification_failed.csv OBJEVY/SUMMARY_NEURAL.md OBJEVY/REJECTED_KNOWN.csv OBJEVY/RECLASSIFICATION_REPORT.csv OBJEVY/INPUT_INVENTORY.csv"
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             [ "$COMMIT_PLOTS_INPUT" != "false" ] && paths="$paths OBJEVY/PLOTS_ZENODO_AMAVET"
           elif [ "$(date -u +%H)" = "00" ]; then
