@@ -14,13 +14,17 @@ Vystup: OBJEVY/MASTER_NEURAL_RANKED_NO_SIMBAD.csv   zebricek overenych novych ob
         OBJEVY/PLOTS_ZENODO_AMAVET/*.png            300 DPI grafy
 
 Premenne prostredia (volitelne):
-  VERIFY_BUDGET_MIN (35)  max. cas na online overovanie
+  VERIFY_BUDGET_MIN (310) max. cas na online overovanie
+  BATCH_SIZE (150)        objektov v jednom hromadnom TAP dotaze
+  PARALLEL_BATCHES (3)    kolko davok bezi sucasne
+  SOFT_CHECKS (1)         VSX + TOI
   CACHE_TTL_DAYS    (14)  ako dlho platí vysledok overenia
   TOP_N             (25)
   OBS_DEC_MIN       (-10) deklinacia, od ktorej je objekt dobre pozorovatelny zo Slovenska
 """
 
 from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
 from io import StringIO
 from pathlib import Path
 import os
@@ -68,7 +72,7 @@ INVENTORY_CSV = BASE_DIR / "INPUT_INVENTORY.csv"
 NO_SIMBAD_DIR.mkdir(parents=True, exist_ok=True)
 PLOTS_DIR.mkdir(parents=True, exist_ok=True)
 
-BUDGET_MIN = float(os.getenv("VERIFY_BUDGET_MIN", "35"))
+BUDGET_MIN = float(os.getenv("VERIFY_BUDGET_MIN", "310"))
 CACHE_TTL_DAYS = int(os.getenv("CACHE_TTL_DAYS", "14"))
 TOP_N = int(os.getenv("TOP_N", "25"))
 OBS_DEC_MIN = float(os.getenv("OBS_DEC_MIN", "-10"))
@@ -137,7 +141,7 @@ def make_session():
         allowed_methods=frozenset(["GET", "POST"]),
         raise_on_status=False,
     )
-    ad = HTTPAdapter(max_retries=retry)
+    ad = HTTPAdapter(max_retries=retry, pool_connections=16, pool_maxsize=48)
     s.mount("https://", ad)
     s.mount("http://", ad)
     s.headers.update({"User-Agent": "neural-ranker/2.0 (github-actions; python-requests)"})
@@ -149,7 +153,7 @@ SESSION = make_session()
 
 def tap_csv(urls, adql, timeout=25):
     """ADQL -> DataFrame. None = sluzba nedostupna/chyba, prazdny DataFrame = bez vysledku."""
-    payload = {"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "csv", "QUERY": adql}
+    payload = {"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "csv", "MAXREC": "100000", "QUERY": adql}
     for url in urls:
         try:
             r = SESSION.post(url, data=payload, timeout=timeout)
@@ -168,11 +172,25 @@ def tap_csv(urls, adql, timeout=25):
 
 
 # ----------------------------------------------------------------------
-# Pomocne klasifikatory kategorii
+# Konfiguracia davkoveho overovania
 # ----------------------------------------------------------------------
+BATCH_SIZE = int(os.getenv("BATCH_SIZE", "150"))
+PARALLEL_BATCHES = max(1, int(os.getenv("PARALLEL_BATCHES", "3")))
+BATCH_SIZES = [BATCH_SIZE] + [x for x in (30, 5, 1) if x < BATCH_SIZE]   # ustup pri chybe
+SBDB_WORKERS = 8
+SBDB_PAUSE = 0.05            # s, proti HTTP 429
+ROW_CAP = 1990               # ak dotaz vrati tolkoto riadkov, mohol byt orezany -> delit
+BATCH_TIMEOUT = 180
+
+SBDB_POOL = ThreadPoolExecutor(max_workers=SBDB_WORKERS)
+TAP_POOL = ThreadPoolExecutor(max_workers=4 * PARALLEL_BATCHES)
+OUTER_POOL = ThreadPoolExecutor(max_workers=PARALLEL_BATCHES)
+
 VIZIER_URLS = ["https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync"]
 TOI_URLS = ["https://exoplanetarchive.ipac.caltech.edu/TAP/sync"]
 SOFT_CHECKS = os.getenv("SOFT_CHECKS", "1") == "1"      # VSX + TOI (ich vypadok neblokuje)
+SOFT_STATE = {"vsx": True, "toi": True}                   # po 3 neuspechoch za sebou sa vypne
+SOFT_FAILS = {"vsx": 0, "toi": 0}
 TRANSIENT_OTYPES = {"SN", "SN*", "SN?", "No*", "No?", "CV*", "CV?", "DN*", "NL*", "AM*", "Nv*"}
 
 OUTPUT_NAME_RE = re.compile(
@@ -188,6 +206,7 @@ ID_ALIASES = ("object_id", "objectid", "oid", "tic_id", "tic", "source_id", "gai
               "gaia_id", "id", "designation", "name")
 CAT_ALIASES = ("category", "finkclass", "fink_class", "classification", "class", "type")
 SSO_COLS = ("speed_arcsec_hr", "eccentricity", "inclination_deg", "denomination")
+CACHE_HEADER = ["cache_key", "state", "reason", "sky_clean", "checked_utc"]
 
 
 def is_sso(category, source_file="", mission=""):
@@ -216,46 +235,106 @@ def truthy(x):
     return str(x).strip().lower() in ("true", "1", "t", "yes")
 
 
+def make_display_id(oid, mission="", source_file=""):
+    """Citatelne ID pre grafy/zebricek: Gaia DR3 source_id, TIC, oznacenie asteroidu ..."""
+    o = str(oid).strip()
+    if o.startswith("GaiaSSO_UNNUM_"):
+        return o.replace("GaiaSSO_UNNUM_", "")
+    if o.startswith("GaiaSSO_"):
+        return o.replace("GaiaSSO_", "")
+    tag = (str(mission) + " " + str(source_file)).upper()
+    if o.isdigit() and "GAIA" in tag:
+        return f"Gaia DR3 {o}"
+    if o.isdigit() and ("TESS" in tag or "TIC" in tag):
+        return f"TIC {o}"
+    m = re.fullmatch(r"TIC[_\s]?(\d+)", o, re.I)
+    return f"TIC {m.group(1)}" if m else o
+
+
+# ----------------------------------------------------------------------
+# Davkove kuzelove dotazy (OR CONTAINS) + klientske priradenie zhod
+# ----------------------------------------------------------------------
+EMPTY = pd.DataFrame()
+
+
+def _or_clauses(items, ra_col, dec_col):
+    return " OR ".join(
+        f"1=CONTAINS(POINT('ICRS', {ra_col}, {dec_col}), "
+        f"CIRCLE('ICRS', {ra:.6f}, {dec:.6f}, {rad / 3600.0:.8f}))"
+        for _, ra, dec, rad in items
+    )
+
+
+def _store_matches(chunk, df, ra_col, dec_col, results):
+    for c in chunk:
+        results[c[0]] = EMPTY
+    if df is None or len(df) == 0 or ra_col not in df.columns or dec_col not in df.columns:
+        return
+    rr = pd.to_numeric(df[ra_col], errors="coerce")
+    dd = pd.to_numeric(df[dec_col], errors="coerce")
+    ok = (rr.notna() & dd.notna() & (dd.abs() <= 90)).values
+    df = df[ok].reset_index(drop=True)
+    if len(df) == 0:
+        return
+    rr, dd = rr[ok].values, dd[ok].values
+    osc = SkyCoord(np.array([c[1] for c in chunk]) * u.deg, np.array([c[2] for c in chunk]) * u.deg)
+    rads = np.array([c[3] for c in chunk], dtype=float)
+    hsc = SkyCoord(rr * u.deg, dd * u.deg)
+    io, ih, sep, _ = hsc.search_around_sky(osc, rads.max() * u.arcsec)
+    sep_as = sep.arcsec
+    good = sep_as <= rads[io]
+    groups = {}
+    for o, h, sp in zip(io[good], ih[good], sep_as[good]):
+        groups.setdefault(int(o), []).append((int(h), float(sp)))
+    for o, lst in groups.items():
+        sub = df.iloc[[x[0] for x in lst]].copy()
+        sub["sep_as"] = [x[1] for x in lst]
+        results[chunk[o][0]] = sub.sort_values("sep_as").reset_index(drop=True)
+
+
+def cone_batch(items, build_query, urls, ra_col, dec_col, timeout=BATCH_TIMEOUT):
+    """items: [(key, ra, dec, rad_arcsec)] -> (results: key->DataFrame, failed: set(key)).
+    Pri chybe/timeoute/orezani sa davka rekurzivne rozdeli (150 -> 30 -> 5 -> 1)."""
+    results, failed = {}, set()
+
+    def solve(chunk):
+        df = tap_csv(urls, build_query(_or_clauses(chunk, ra_col, dec_col)), timeout=timeout)
+        truncated = df is not None and len(df) >= ROW_CAP
+        if (df is None or truncated) and len(chunk) > 1:
+            nxt = max([x for x in BATCH_SIZES if x < len(chunk)] or [1])
+            for i in range(0, len(chunk), nxt):
+                solve(chunk[i:i + nxt])
+            return
+        if df is None:
+            failed.update(c[0] for c in chunk)
+            return
+        _store_matches(chunk, df, ra_col, dec_col, results)
+
+    for i in range(0, len(items), max(BATCH_SIZES[0], 1)):
+        solve(items[i:i + BATCH_SIZES[0]])
+    return results, failed
+
+
+def q_simbad(cl):
+    return f"SELECT main_id, otype, ra, dec FROM basic WHERE {cl}"
+
+
+def q_gaia(cl):
+    return ("SELECT source_id, ra, dec, phot_g_mean_mag, phot_variable_flag, "
+            "in_qso_candidates, in_galaxy_candidates FROM gaiadr3.gaia_source WHERE " + cl)
+
+
+def q_vsx(cl):
+    return f'SELECT Name, Type, RAJ2000, DEJ2000 FROM "B/vsx/vsx" WHERE {cl}'
+
+
+def q_toi(cl):
+    return f"SELECT toi, tid, ra, dec FROM toi WHERE {cl}"
+
+
 # ----------------------------------------------------------------------
 # Overovanie
 # ----------------------------------------------------------------------
-def simbad_hits(ra, dec, rad_arcsec):
-    """Zoznam (main_id, otype) v okruhu; None = SIMBAD nedostupny."""
-    adql = (
-        "SELECT TOP 5 main_id, otype FROM basic WHERE "
-        f"1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra}, {dec}, {rad_arcsec / 3600.0}))"
-    )
-    df = tap_csv(SIMBAD_URLS, adql, timeout=25)
-    if df is None:
-        return None
-    if len(df) == 0 or "main_id" not in df.columns:
-        return []
-    ot = df["otype"] if "otype" in df.columns else pd.Series([""] * len(df))
-    return [(str(a).strip(), str(b).strip()) for a, b in zip(df["main_id"], ot)]
-
-
-def soft_vsx(ra, dec, rad=5.0):
-    adql = ('SELECT TOP 3 * FROM "B/vsx/vsx" WHERE 1=CONTAINS('
-            f"POINT('ICRS', RAJ2000, DEJ2000), CIRCLE('ICRS', {ra}, {dec}, {rad / 3600.0}))")
-    df = tap_csv(VIZIER_URLS, adql, timeout=40)
-    if df is None:
-        return None
-    if len(df) == 0:
-        return ""
-    return str(df["Name"].iloc[0]) if "Name" in df.columns else str(df.iloc[0, 0])
-
-
-def soft_toi(ra, dec, rad=6.0):
-    adql = ("SELECT TOP 3 toi, tid FROM toi WHERE 1=CONTAINS("
-            f"POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra}, {dec}, {rad / 3600.0}))")
-    df = tap_csv(TOI_URLS, adql, timeout=40)
-    if df is None:
-        return None
-    if len(df) == 0:
-        return ""
-    return f"TOI-{df['toi'].iloc[0]}" if "toi" in df.columns else "TOI"
-
-
 def verify_sso(obj_id):
     name = re.sub(r"^GaiaSSO(_UNNUM)?_", "", str(obj_id)).strip()
     if not name or name.upper().startswith("ZTF"):
@@ -265,6 +344,8 @@ def verify_sso(obj_id):
         rs = SESSION.get(SBDB_URL, params={"sstr": name}, timeout=20)
     except requests.RequestException:
         return "FAILED", "SBDB_UNREACHABLE", "N/A"
+    finally:
+        time.sleep(SBDB_PAUSE)
     if rs.status_code in (200, 300):
         return "KNOWN", f"KNOWN_SBDB:{name}", "N/A"
     if rs.status_code == 404:
@@ -272,80 +353,133 @@ def verify_sso(obj_id):
     return "FAILED", f"SBDB_HTTP_{rs.status_code}", "N/A"
 
 
-def verify_single_object(ra, dec, category, obj_id, source_file="", mission=""):
-    """Vrati (stav, dovod, cistota_oblohy). stav: NEW | KNOWN | FAILED."""
-    cat = str(category).upper()
-    if is_sso(cat, source_file, mission):
-        return verify_sso(obj_id)
+def _soft_update(kind, items, failed):
+    """Po 3 uplne neuspesnych davkach za sebou sa dana mekka kontrola v tomto behu vypne."""
+    if items and len(failed) >= len(items):
+        SOFT_FAILS[kind] += 1
+        if SOFT_FAILS[kind] >= 3 and SOFT_STATE[kind]:
+            SOFT_STATE[kind] = False
+            log(f"!!! mekka kontrola {kind.upper()} opakovane zlyhava - vypinam ju pre zvysok behu")
+    elif items:
+        SOFT_FAILS[kind] = 0
 
-    extragal = is_extragal(cat)
-    transient = is_transient(cat)
-    tokens = set(cat.split("_"))
 
-    # --- SIMBAD ---
-    rad = SIMBAD_RADIUS_EXTRAGAL if extragal else SIMBAD_RADIUS_STELLAR
-    hits = simbad_hits(ra, dec, rad)
-    if hits is None:
-        return "FAILED", "SIMBAD_UNREACHABLE", "N/A"
-    if transient:
-        # hostitelska galaxia/hviezda v SIMBAD nie je znamy transient; pocita sa len transientny otype
-        tr = [h for h in hits if h[1] in TRANSIENT_OTYPES or h[1].startswith("SN")]
-        if tr:
-            return "KNOWN", f"KNOWN_SIMBAD_TRANSIENT:{tr[0][0]}({tr[0][1]})", "N/A"
-    elif hits:
-        return "KNOWN", f"KNOWN_SIMBAD:{hits[0][0]}({hits[0][1]})", "N/A"
+def verify_batch(recs):
+    """Overi davku zaznamov. Vrati zoznam (stav, dovod, cistota_oblohy); stav: NEW | KNOWN | FAILED."""
+    n = len(recs)
+    out = [None] * n
+    cats = [str(r["category"]).upper() for r in recs]
+    sso = [is_sso(cats[i], recs[i].get("source_file", ""), recs[i].get("source_mission", ""))
+           for i in range(n)]
 
-    # --- Gaia DR3 ---
-    adql_gaia = (
-        "SELECT TOP 20 source_id, phot_g_mean_mag, phot_variable_flag, "
-        "in_qso_candidates, in_galaxy_candidates, "
-        f"DISTANCE(POINT('ICRS', ra, dec), POINT('ICRS', {ra}, {dec})) AS sep_deg "
-        "FROM gaiadr3.gaia_source "
-        f"WHERE 1=CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {ra}, {dec}, {6.0 / 3600.0})) "
-        "ORDER BY sep_deg"
-    )
-    gdf = tap_csv(GAIA_URLS, adql_gaia, timeout=40)
-    if gdf is None:
-        return "FAILED", "GAIA_UNREACHABLE", "N/A"
+    # SSO: paralelne cez SBDB (8 vlakien)
+    sso_futs = {i: SBDB_POOL.submit(verify_sso, str(recs[i]["object_id"])) for i in range(n) if sso[i]}
 
-    sky_clean = "CLEAN_ISOLATED"
-    if len(gdf) > 0 and "sep_deg" in gdf.columns:
-        gdf["sep_as"] = pd.to_numeric(gdf["sep_deg"], errors="coerce") * 3600.0
-        near = gdf[gdf["sep_as"] <= 2.0]
-        n_far = int(len(gdf) - len(near))
-        if len(near) > 0:
-            top = near.iloc[0]
-            if (tokens & VAR_TOKENS) and str(top.get("phot_variable_flag", "")).upper() == "VARIABLE":
-                return "KNOWN", "KNOWN_GAIA_VARI", "N/A"
-            if any(t in cat for t in AGN_TOKENS) and not transient and truthy(top.get("in_qso_candidates", False)):
-                return "KNOWN", "KNOWN_GAIA_QSO", "N/A"
-            if ("DROPOUT" in cat or "HIGH_Z" in cat) and top["sep_as"] <= 1.5:
-                return "KNOWN", "GAIA_STAR_AT_POSITION", "N/A"
-        if n_far > 0:
-            sky_clean = f"NEIGHBOR_WARNING({n_far}_stars)"
+    fixed = [i for i in range(n) if not sso[i]]
+    sim_res = gaia_res = vsx_res = toi_res = {}
+    sim_fail = gaia_fail = vsx_fail = toi_fail = set()
+    var_idx, toi_idx = [], []
+    if fixed:
+        pos = lambda i: (float(recs[i]["ra_deg"]), float(recs[i]["dec_deg"]))
+        sim_items = [(i, *pos(i), SIMBAD_RADIUS_EXTRAGAL if is_extragal(cats[i]) else SIMBAD_RADIUS_STELLAR)
+                     for i in fixed]
+        gaia_items = [(i, *pos(i), 6.0) for i in fixed]
+        if SOFT_CHECKS:
+            if SOFT_STATE["vsx"]:
+                var_idx = [i for i in fixed if (set(cats[i].split("_")) & VAR_TOKENS) and not is_transient(cats[i])]
+            if SOFT_STATE["toi"]:
+                toi_idx = [i for i in fixed if ("TRANSIT" in cats[i] or "EXOPLANET" in cats[i])
+                           and not is_transient(cats[i])]
+        vsx_items = [(i, *pos(i), 5.0) for i in var_idx]
+        toi_items = [(i, *pos(i), 6.0) for i in toi_idx]
 
-    # --- doplnkove (mekke) kontroly: VSX pre premenne, TOI pre tranzity ---
-    notes = []
-    if SOFT_CHECKS and not transient:
-        if tokens & VAR_TOKENS:
-            v = soft_vsx(ra, dec)
-            time.sleep(REQUEST_PAUSE)
-            if v:
-                return "KNOWN", f"KNOWN_VSX:{v}", "N/A"
-            notes.append("VSX_OK" if v is not None else "VSX_SKIPPED")
-        if "TRANSIT" in cat or "EXOPLANET" in cat:
-            t = soft_toi(ra, dec)
-            time.sleep(REQUEST_PAUSE)
-            if t:
-                return "KNOWN", f"KNOWN_{t}", "N/A"
-            notes.append("TOI_OK" if t is not None else "TOI_SKIPPED")
+        f_sim = TAP_POOL.submit(cone_batch, sim_items, q_simbad, SIMBAD_URLS, "ra", "dec")
+        f_gaia = TAP_POOL.submit(cone_batch, gaia_items, q_gaia, GAIA_URLS, "ra", "dec")
+        f_vsx = TAP_POOL.submit(cone_batch, vsx_items, q_vsx, VIZIER_URLS, "RAJ2000", "DEJ2000") if vsx_items else None
+        f_toi = TAP_POOL.submit(cone_batch, toi_items, q_toi, TOI_URLS, "ra", "dec") if toi_items else None
+        sim_res, sim_fail = f_sim.result()
+        gaia_res, gaia_fail = f_gaia.result()
+        if f_vsx:
+            vsx_res, vsx_fail = f_vsx.result()
+            _soft_update("vsx", vsx_items, vsx_fail)
+        if f_toi:
+            toi_res, toi_fail = f_toi.result()
+            _soft_update("toi", toi_items, toi_fail)
 
-    reason = "VERIFIED_NEW_UNCATALOGED" + (f"[{','.join(notes)}]" if notes else "")
-    return "NEW", reason, sky_clean
+    var_set, toi_set = set(var_idx), set(toi_idx)
+    for i in fixed:
+        cat = cats[i]
+        tokens = set(cat.split("_"))
+        transient = is_transient(cat)
+
+        if i in sim_fail:
+            out[i] = ("FAILED", "SIMBAD_UNREACHABLE", "N/A")
+            continue
+        hits = sim_res.get(i, EMPTY)
+        if len(hits):
+            if transient:
+                # hostitel (galaxia/hviezda) nie je znamy transient; pocita sa len transientny otype
+                tr = hits[hits["otype"].astype(str).map(lambda o: o in TRANSIENT_OTYPES or o.startswith("SN"))]
+                if len(tr):
+                    out[i] = ("KNOWN", f"KNOWN_SIMBAD_TRANSIENT:{str(tr.iloc[0]['main_id']).strip()}"
+                                       f"({str(tr.iloc[0]['otype']).strip()})", "N/A")
+                    continue
+            else:
+                h = hits.iloc[0]
+                out[i] = ("KNOWN", f"KNOWN_SIMBAD:{str(h['main_id']).strip()}({str(h['otype']).strip()})", "N/A")
+                continue
+
+        if i in gaia_fail:
+            out[i] = ("FAILED", "GAIA_UNREACHABLE", "N/A")
+            continue
+        g = gaia_res.get(i, EMPTY)
+        sky = "CLEAN_ISOLATED"
+        if len(g):
+            near = g[g["sep_as"] <= 2.0]
+            n_far = int(len(g) - len(near))
+            if len(near):
+                top = near.iloc[0]
+                if (tokens & VAR_TOKENS) and str(top.get("phot_variable_flag", "")).upper() == "VARIABLE":
+                    out[i] = ("KNOWN", "KNOWN_GAIA_VARI", "N/A")
+                    continue
+                if any(t in cat for t in AGN_TOKENS) and not transient and truthy(top.get("in_qso_candidates", False)):
+                    out[i] = ("KNOWN", "KNOWN_GAIA_QSO", "N/A")
+                    continue
+                if ("DROPOUT" in cat or "HIGH_Z" in cat) and top["sep_as"] <= 1.5:
+                    out[i] = ("KNOWN", "GAIA_STAR_AT_POSITION", "N/A")
+                    continue
+            if n_far > 0:
+                sky = f"NEIGHBOR_WARNING({n_far}_stars)"
+
+        notes = []
+        if i in var_set:
+            if i in vsx_fail:
+                notes.append("VSX_SKIPPED")
+            else:
+                v = vsx_res.get(i, EMPTY)
+                if len(v):
+                    nm = str(v.iloc[0]["Name"]) if "Name" in v.columns else str(v.iloc[0, 0])
+                    out[i] = ("KNOWN", f"KNOWN_VSX:{nm.strip()}", "N/A")
+                    continue
+                notes.append("VSX_OK")
+        if i in toi_set:
+            if i in toi_fail:
+                notes.append("TOI_SKIPPED")
+            else:
+                t = toi_res.get(i, EMPTY)
+                if len(t):
+                    out[i] = ("KNOWN", f"KNOWN_TOI-{t.iloc[0]['toi']}" if "toi" in t.columns else "KNOWN_TOI", "N/A")
+                    continue
+                notes.append("TOI_OK")
+        out[i] = ("NEW", "VERIFIED_NEW_UNCATALOGED" + (f"[{','.join(notes)}]" if notes else ""), sky)
+
+    for i, f in sso_futs.items():
+        out[i] = f.result()
+    return out
 
 
 # ----------------------------------------------------------------------
-# Cache (s expiraciou)
+# Cache (s expiraciou, priebezne pridavanie po kazdej davke)
 # ----------------------------------------------------------------------
 def load_cache():
     if not CACHE_CSV.exists():
@@ -353,26 +487,38 @@ def load_cache():
     try:
         cdf = pd.read_csv(CACHE_CSV, dtype=str).fillna("")
     except Exception:
+        CACHE_CSV.unlink(missing_ok=True)
         return {}
-    if not {"cache_key", "state", "reason", "sky_clean", "checked_utc"} <= set(cdf.columns):
-        return {}   # stary format cache -> znovu overit
+    if not set(CACHE_HEADER) <= set(cdf.columns):
+        CACHE_CSV.unlink(missing_ok=True)       # stary format -> zacat nanovo
+        return {}
     cutoff = datetime.now(timezone.utc) - timedelta(days=CACHE_TTL_DAYS)
     out = {}
-    for r in cdf.to_dict("records"):
+    for r in cdf.to_dict("records"):            # neskorsie riadky prepisu skorsie
         try:
             ts = datetime.fromisoformat(r["checked_utc"])
         except ValueError:
             continue
         if ts >= cutoff and r["state"] in ("NEW", "KNOWN"):
             out[r["cache_key"]] = r
+        else:
+            out.pop(r["cache_key"], None)
     return out
 
 
+def append_cache(entries):
+    if not entries:
+        return
+    new_file = not CACHE_CSV.exists()
+    pd.DataFrame(entries, columns=CACHE_HEADER).to_csv(CACHE_CSV, mode="a", header=new_file, index=False)
+
+
 def save_cache(cache):
+    """Zhutenie cache na konci behu (bez duplikatov a expirovanych)."""
     if not cache:
         return
     tmp = CACHE_CSV.with_suffix(".tmp")
-    pd.DataFrame(list(cache.values())).to_csv(tmp, index=False)
+    pd.DataFrame(list(cache.values()), columns=CACHE_HEADER).to_csv(tmp, index=False)
     tmp.replace(CACHE_CSV)
 
 
@@ -442,7 +588,12 @@ def read_inputs():
         inv = {"file": rel, "label": infer_label(rel), "rows": 0, "valid_rows": 0,
                "ra_col": "", "dec_col": "", "id_col": "", "cat_col": "", "status": ""}
         try:
-            df = pd.read_csv(csv_path, on_bad_lines="skip", low_memory=False)
+            head = pd.read_csv(csv_path, nrows=0).columns
+            low = {c.lower().strip(): c for c in head}
+            id_col = _pick(low, ID_ALIASES)
+            # ID citame ako text (Gaia source_id ma 19 cifier, float by ho znicil)
+            df = pd.read_csv(csv_path, on_bad_lines="skip", low_memory=False,
+                             dtype={id_col: str} if id_col else None)
         except Exception as e:
             inv["status"] = f"READ_ERROR:{str(e)[:60]}"
             inventory.append(inv)
@@ -452,9 +603,8 @@ def read_inputs():
             inv["status"] = "EMPTY"
             inventory.append(inv)
             continue
-        low = {c.lower().strip(): c for c in df.columns}
         ra_col, dec_col = _pick(low, RA_ALIASES), _pick(low, DEC_ALIASES)
-        id_col, cat_col = _pick(low, ID_ALIASES), _pick(low, CAT_ALIASES)
+        cat_col = _pick(low, CAT_ALIASES)
         inv.update(ra_col=ra_col or "", dec_col=dec_col or "", id_col=id_col or "", cat_col=cat_col or "")
         if not ra_col or not dec_col:
             inv["status"] = "NO_COORDINATES"
@@ -470,10 +620,10 @@ def read_inputs():
             inventory.append(inv)
             continue
 
-        out["object_id"] = (
-            df.loc[out.index, id_col].astype(str).str.strip() if id_col
-            else [f"{csv_path.stem}_{i}" for i in out.index]
-        )
+        if id_col:
+            out["object_id"] = df.loc[out.index, id_col].astype(str).str.strip()
+        else:
+            out["object_id"] = [f"POS_{r:.5f}_{d:+.5f}" for r, d in zip(out["ra_deg"], out["dec_deg"])]
         fallback = infer_category_from_name(csv_path.stem)
         if cat_col:
             cat = df.loc[out.index, cat_col].astype(str).str.upper().str.strip().str.replace(r"\s+", "_", regex=True)
@@ -494,6 +644,11 @@ def read_inputs():
         out["source_location"] = rel
         out["original_label"] = inv["label"]
         out = out[~out["category"].isin(EXCLUDED_CATEGORIES)]
+        # pamat: ponechat len stlpce potrebne pre overenie a priznaky
+        keep = ["ra_deg", "dec_deg", "object_id", "category", "source_mission", "metrics",
+                "source_file", "source_location", "original_label", "timestamp_utc"]
+        keep += [c for c in NUM_COLS + list(SSO_COLS) if c in out.columns and c not in keep]
+        out = out[[c for c in dict.fromkeys(keep) if c in out.columns]]     # bez duplicit stlpcov
         inv["valid_rows"] = len(out)
         inv["status"] = "OK"
         inventory.append(inv)
@@ -577,80 +732,114 @@ def load_and_verify_all():
     combined = dedupe(combined)
     log(f"Vstup: {n_raw} riadkov -> {len(combined)} unikatnych objektov po deduplikacii")
 
-    # najdolezitejsie kategorie sa overuju prve (zvysok pri vycerpani limitu pocka na dalsi beh)
+    # PRIORITNA FRONTA: najvzacnejsie kategorie sa overuju ako prve
     combined["_prio"] = combined["category"].map(CATEGORY_PRIORITY).fillna(50)
     combined = combined.sort_values("_prio", kind="stable").drop(columns=["_prio"]).reset_index(drop=True)
+    n = len(combined)
+
+    states = np.full(n, "PENDING", dtype=object)
+    reasons = np.full(n, "", dtype=object)
+    skies = np.full(n, "N/A", dtype=object)
+    pend_reason = np.full(n, "", dtype=object)
 
     cache = load_cache()
-    deadline = time.time() + BUDGET_MIN * 60.0
-    verified, known_log, pending, report = [], [], [], []
-    newly, fails_in_row, aborted = 0, 0, False
+    keys = [f"{o}_{r:.4f}_{d:.4f}" for o, r, d in zip(combined["object_id"], combined["ra_deg"], combined["dec_deg"])]
+    todo = []
+    for i, k in enumerate(keys):
+        c = cache.get(k)
+        if c:
+            states[i], reasons[i], skies[i] = c["state"], c["reason"], c["sky_clean"]
+        else:
+            todo.append(i)
+    log(f"Cache: {n - len(todo)} uz overenych, {len(todo)} caka na online overenie "
+        f"(davky po {BATCH_SIZE}, {PARALLEL_BATCHES} paralelne)")
+
+    t0 = time.time()
+    deadline = t0 + BUDGET_MIN * 60.0
+    stats = {"done": 0, "aborted": False}
     now_iso = lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")
 
-    def add_report(rec, verdict, reason):
-        report.append({
-            "object_id": rec["object_id"], "category": rec["category"],
-            "ra_deg": rec["ra_deg"], "dec_deg": rec["dec_deg"],
-            "original_labels": rec["original_labels"], "source_locations": rec["source_locations"],
-            "verdict": verdict, "reason": reason,
-            "reclassification": reclassify(rec["original_labels"], verdict),
-        })
+    def process_queue(indices):
+        """Prejde frontu po skupinach davok. Vrati indexy, ktore zlyhali (siet/limit)."""
+        failed_idx, bad_groups = [], 0
+        step = BATCH_SIZE * PARALLEL_BATCHES
+        for s0 in range(0, len(indices), step):
+            if stats["aborted"] or time.time() > deadline:
+                for i in indices[s0:]:
+                    pend_reason[i] = "SERVICE_DOWN" if stats["aborted"] else "BUDGET_EXHAUSTED"
+                break
+            group = indices[s0:s0 + step]
+            chunks = [group[j:j + BATCH_SIZE] for j in range(0, len(group), BATCH_SIZE)]
+            futs = [OUTER_POOL.submit(verify_batch, combined.loc[ch].to_dict("records")) for ch in chunks]
+            entries, n_fail = [], 0
+            for ch, fut in zip(chunks, futs):
+                try:
+                    res = fut.result()
+                except Exception as e:      # neocakavana chyba v davke -> vsetko ostane PENDING
+                    log(f"[davka zlyhala: {e}]")
+                    res = [("FAILED", "BATCH_EXCEPTION", "N/A")] * len(ch)
+                for i, (st, rs, sk) in zip(ch, res):
+                    if st == "FAILED":
+                        pend_reason[i] = rs
+                        failed_idx.append(i)
+                        n_fail += 1
+                    else:
+                        states[i], reasons[i], skies[i] = st, rs, sk
+                        entries.append({"cache_key": keys[i], "state": st, "reason": rs,
+                                        "sky_clean": sk, "checked_utc": now_iso()})
+                        cache[keys[i]] = entries[-1]
+            append_cache(entries)               # priebezne ulozenie po kazdej skupine davok
+            stats["done"] += len(group)
+            el = time.time() - t0
+            rate = stats["done"] / el if el > 0 else 0.0
+            eta = (len(todo) - stats["done"]) / rate / 60.0 if rate > 0 else float("inf")
+            log(f"[{100.0 * min(stats['done'], len(todo)) / max(len(todo), 1):5.1f}%] "
+                f"{min(stats['done'], len(todo))}/{len(todo)} | {rate:.1f} obj/s | "
+                f"zostava ~{eta:.0f} min | zlyhane v skupine: {n_fail}")
+            bad_groups = bad_groups + 1 if n_fail >= 0.9 * len(group) else 0
+            if bad_groups >= 3:
+                log("!!! 3 skupiny za sebou prakticky bez odpovede - sluzby su nedostupne, koncim overovanie")
+                stats["aborted"] = True
+        return failed_idx
 
-    for rec in combined.to_dict("records"):
-        ra, dec = float(rec["ra_deg"]), float(rec["dec_deg"])
-        cat, oid = str(rec["category"]), str(rec["object_id"])
-        ckey = f"{oid}_{ra:.4f}_{dec:.4f}"
-
-        if ckey in cache:
-            res = cache[ckey]
-            state, reason, sky = res["state"], res["reason"], res["sky_clean"]
-        else:
-            if aborted or time.time() > deadline:
-                why = "SERVICE_DOWN" if aborted else "BUDGET_EXHAUSTED"
-                pending.append({**rec, "pending_reason": why})
-                add_report(rec, "PENDING", why)
-                continue
-            state, reason, sky = verify_single_object(
-                ra, dec, cat, oid, rec.get("source_file", ""), rec.get("source_mission", "")
-            )
-            if state == "FAILED":
-                pending.append({**rec, "pending_reason": reason})
-                add_report(rec, "PENDING", reason)
-                fails_in_row += 1
-                if fails_in_row >= MAX_CONSECUTIVE_FAILS:
-                    log(f"!!! {MAX_CONSECUTIVE_FAILS} zlyhani za sebou - koncim online overovanie")
-                    aborted = True
-                time.sleep(1.0)
-                continue
-            fails_in_row = 0
-            cache[ckey] = {"cache_key": ckey, "state": state, "reason": reason,
-                           "sky_clean": sky, "checked_utc": now_iso()}
-            newly += 1
-            time.sleep(REQUEST_PAUSE)
-            if newly % 25 == 0:
-                save_cache(cache)
-
-        if reason == "SSO_ZTF_NOT_RECHECKED" and \
-                set(str(rec["original_labels"]).split(";")) & {"KNOWN", "SIMBAD_MATCH"}:
-            # chyba cas pozorovania -> nemozno overit; povodne zaradenie ako znamy sa necha (konzervativne)
-            state, reason = "KNOWN", "KEPT_ORIGINAL_KNOWN_NOT_RECHECKABLE"
-        rc = reclassify(rec["original_labels"], state)
-        add_report(rec, state, reason)
-        if state == "NEW":
-            rec = dict(rec)
-            rec["verification_status"] = reason
-            rec["sky_cleanliness"] = sky
-            rec["reclassification"] = rc
-            verified.append(rec)
-        else:
-            known_log.append({"object_id": oid, "category": cat, "ra_deg": ra, "dec_deg": dec,
-                              "reject_reason": reason, "original_labels": rec["original_labels"],
-                              "source_locations": rec["source_locations"], "reclassification": rc})
-
+    failed = process_queue(todo)
+    for attempt in (1, 2):                      # opakovanie zlyhanych (cielom je PENDING = 0)
+        if failed and not stats["aborted"] and time.time() < deadline:
+            log(f"Opakujem {len(failed)} zlyhanych objektov (pokus {attempt})")
+            time.sleep(20)
+            stats["done"] = 0
+            todo_backup = len(todo)
+            todo = failed
+            failed = process_queue(failed)
+            todo = list(range(todo_backup))      # len pre vypis percent
     save_cache(cache)
+
+    # ZTF pohybliive objekty sa nedaju znovu overit -> povodne 'zname' sa necha (konzervativne)
+    for i in np.where(reasons == "SSO_ZTF_NOT_RECHECKED")[0]:
+        if set(str(combined.at[i, "original_labels"]).split(";")) & {"KNOWN", "SIMBAD_MATCH"}:
+            states[i], reasons[i] = "KNOWN", "KEPT_ORIGINAL_KNOWN_NOT_RECHECKABLE"
+
+    combined["verdict"] = states
+    combined["verification_status"] = reasons
+    combined["sky_cleanliness"] = skies
+    combined["reclassification"] = [reclassify(l, s) if s in ("NEW", "KNOWN") else "PENDING"
+                                    for l, s in zip(combined["original_labels"], states)]
+    combined["pending_reason"] = pend_reason
+
+    is_new, is_known = states == "NEW", states == "KNOWN"
+    verified = combined[is_new].drop(columns=["verdict", "pending_reason"]).reset_index(drop=True)
+    known_log = combined.loc[is_known, ["object_id", "category", "ra_deg", "dec_deg", "verification_status",
+                                       "original_labels", "source_locations", "reclassification"]] \
+        .rename(columns={"verification_status": "reject_reason"}).reset_index(drop=True)
+    pending = combined[~(is_new | is_known)].reset_index(drop=True)
+    report = combined[["object_id", "category", "ra_deg", "dec_deg", "original_labels", "source_locations",
+                       "verdict", "verification_status", "reclassification"]] \
+        .rename(columns={"verification_status": "reason"})
+    report.loc[~(is_new | is_known), "reason"] = pend_reason[~(is_new | is_known)]
+
     log(f"=== OVERENIE: {len(verified)} NOVYCH | {len(known_log)} ZNAMYCH | "
-        f"{len(pending)} NEOVERENYCH | {newly} novych dotazov ===")
-    return pd.DataFrame(verified), pd.DataFrame(known_log), pd.DataFrame(pending), pd.DataFrame(report)
+        f"{len(pending)} NEOVERENYCH (PENDING) | cas {(time.time() - t0) / 60:.1f} min ===")
+    return verified, known_log, pending, report
 
 
 # ----------------------------------------------------------------------
@@ -738,13 +927,17 @@ class BetaVAE(nn.Module):
         return self.decoder(z), mu, logvar
 
 
-def train_vae(X, seed, epochs=150, beta_max=0.05):
+def train_vae(X, seed, epochs=None, beta_max=0.05):
     torch.manual_seed(seed)
     n, d = X.shape
+    bs = 64 if n < 5000 else (256 if n < 40000 else 1024)          # velke vstupy -> vacsie davky
+    steps_per_epoch = int(np.ceil(n / bs))
+    if epochs is None:
+        epochs = int(np.clip(30000 / steps_per_epoch, 12, 150))     # strop ~30k krokov na model
     latent_dim = int(min(8, max(2, d)))
     model = BetaVAE(d, latent_dim)
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
-    loader = DataLoader(TensorDataset(torch.from_numpy(X)), batch_size=min(64, n), shuffle=True)
+    loader = DataLoader(TensorDataset(torch.from_numpy(X)), batch_size=min(bs, n), shuffle=True)
     warm = max(1, int(0.3 * epochs))
 
     model.train()
@@ -816,8 +1009,8 @@ def run_ranking(df):
             if latent is None:
                 latent = mu
         vae_score = np.mean(errs, axis=0)
-        iso_lat = -IsolationForest(n_estimators=300, random_state=42).fit(latent).score_samples(latent)
-        iso_x = -IsolationForest(n_estimators=300, random_state=42).fit(X).score_samples(X)
+        iso_lat = -IsolationForest(n_estimators=200, random_state=42).fit(latent).score_samples(latent)
+        iso_x = -IsolationForest(n_estimators=200, random_state=42).fit(X).score_samples(X)
         iso_score = 0.5 * pct_rank(iso_lat) + 0.5 * pct_rank(iso_x)
     else:
         vae_score = pct_rank(np.linalg.norm(X, axis=1))
@@ -886,8 +1079,8 @@ def plot_sky(df):
     if len(rest):
         ra = np.where(rest["ra_deg"] > 180, rest["ra_deg"] - 360, rest["ra_deg"])
         ax.scatter(-np.radians(ra), np.radians(rest["dec_deg"]), s=12, alpha=0.6,
-                   color="#888888", label=f"ostatne ({len(rest)})")
-    ax.set_title(f"All-Sky Verified Uncataloged Candidates (N = {len(df)})", fontsize=13, fontweight="bold", pad=18)
+                   color="#888888", label=f"other ({len(rest)})")
+    ax.set_title(f"All-Sky Distribution of Verified Uncataloged Candidates (N = {len(df)})", fontsize=13, fontweight="bold", pad=18)
     ax.legend(loc="lower center", bbox_to_anchor=(0.5, -0.30), ncol=3, fontsize=8)
     fig.savefig(PLOTS_DIR / "01_all_sky_mollweide.png", dpi=300, bbox_inches="tight")
     plt.close(fig)
@@ -925,12 +1118,12 @@ def plot_categories(df):
     a1.set_yticks(y)
     a1.set_yticklabels(cs.index, fontsize=9)
     a1.invert_yaxis()
-    a1.set_xlabel("Overene nove kandidaty")
-    a1.set_title("Pocty podla kategorie", fontweight="bold")
+    a1.set_xlabel("Verified new candidates")
+    a1.set_title("Counts by category", fontweight="bold")
     a2.barh(y, cs["mean_score"], color="#ff9f1c")
     a2.set_xlim(0, 105)
-    a2.set_xlabel("Priemerne skore")
-    a2.set_title("Kvalita detekcie", fontweight="bold")
+    a2.set_xlabel("Mean neural quality score")
+    a2.set_title("Detection quality", fontweight="bold")
     fig.tight_layout()
     fig.savefig(PLOTS_DIR / "03_category_quality_distribution.png", dpi=300, bbox_inches="tight")
     plt.close(fig)
@@ -941,8 +1134,8 @@ def plot_missions(df):
     mc = df["source_mission"].astype(str).value_counts().head(10)
     fig, ax = plt.subplots(figsize=(8, 5), dpi=300)
     bars = ax.bar(mc.index, mc.values, color="#2ec4b6")
-    ax.set_ylabel("Pocet overenych kandidatov")
-    ax.set_title("Multi-Mission Synergy", fontweight="bold")
+    ax.set_ylabel("Number of verified candidates")
+    ax.set_title("Multi-Mission Contribution", fontweight="bold")
     plt.setp(ax.get_xticklabels(), rotation=30, ha="right", fontsize=9)
     for b in bars:
         ax.text(b.get_x() + b.get_width() / 2.0, b.get_height() + 0.2, f"{int(b.get_height())}",
@@ -954,15 +1147,16 @@ def plot_missions(df):
 @safe_plot
 def plot_top(df):
     top = df.nsmallest(TOP_N, "global_rank")
-    labels = [f"#{r} {c[:26]} | {o[:22]}" for r, c, o in zip(top["global_rank"], top["category"], top["object_id"])]
+    ids = top["display_id"] if "display_id" in top.columns else top["object_id"]
+    labels = [f"#{r} {c[:28]} | {str(o)[:26]}" for r, c, o in zip(top["global_rank"], top["category"], ids)]
     fig, ax = plt.subplots(figsize=(10, max(4, 0.32 * len(top) + 1.5)), dpi=300)
     ax.barh(np.arange(len(top)), top["neural_quality_score"], color="#e71d36")
     ax.set_yticks(np.arange(len(top)))
     ax.set_yticklabels(labels, fontsize=7.5)
     ax.invert_yaxis()
     ax.set_xlim(0, 105)
-    ax.set_xlabel("Neural Quality Score")
-    ax.set_title(f"Top {len(top)} kandidatov v zebricku", fontweight="bold")
+    ax.set_xlabel("Neural Quality Score (0-100)")
+    ax.set_title(f"Top {len(top)} Candidates by Neural Quality Score", fontweight="bold")
     fig.tight_layout()
     fig.savefig(PLOTS_DIR / "05_top_ranking.png", dpi=300, bbox_inches="tight")
     plt.close(fig)
@@ -1005,7 +1199,7 @@ def write_summary(df, report, n_known, n_pending):
     ]
     for _, r in df.nsmallest(TOP_N, "global_rank").iterrows():
         lines.append(
-            f"| {r['global_rank']} | {r['category']} | {r['neural_quality_score']} | {r['object_id']} | "
+            f"| {r['global_rank']} | {r['category']} | {r['neural_quality_score']} | {r.get('display_id', r['object_id'])} | "
             f"{r['ra_deg']:.4f} | {r['dec_deg']:.4f} | {r['verification_status']} | "
             f"{r.get('original_labels', '')} | {r['anomaly_driver']} |"
         )
@@ -1038,9 +1232,11 @@ def main():
         return
 
     ranked, latent = run_ranking(df_verified)
+    ranked["display_id"] = [make_display_id(o, m, f) for o, m, f in
+                            zip(ranked["object_id"], ranked["source_mission"], ranked["source_file"])]
     priority = ["global_rank", "category", "neural_quality_score", "anomaly_driver", "sky_cleanliness",
                 "verification_status", "reclassification", "original_labels", "source_locations",
-                "also_flagged_as", "source_mission", "object_id", "ra_deg", "dec_deg", "metrics",
+                "also_flagged_as", "source_mission", "display_id", "object_id", "ra_deg", "dec_deg", "metrics",
                 "source_file", "ranked_utc"]
     drop_cols = ("category_rank", "is_sso", "source_location", "original_label")
     other = [c for c in ranked.columns if c not in priority and c not in drop_cols]
