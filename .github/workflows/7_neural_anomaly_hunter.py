@@ -16,6 +16,7 @@ Vystup: OBJEVY/MASTER_NEURAL_RANKED_NO_SIMBAD.csv   zebricek overenych novych ob
 Premenne prostredia (volitelne):
   VERIFY_BUDGET_MIN (310) max. cas na online overovanie
   BATCH_SIZE (150)        objektov v jednom hromadnom TAP dotaze
+  CHECKPOINT_EVERY (15000) po kolkych novo overenych sa robi commit+push (GIT_CHECKPOINT=1)
   PARALLEL_BATCHES (3)    kolko davok bezi sucasne
   SOFT_CHECKS (1)         VSX + TOI
   CACHE_TTL_DAYS    (14)  ako dlho platí vysledok overenia
@@ -25,10 +26,13 @@ Premenne prostredia (volitelne):
 
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeout
 from io import StringIO
 from pathlib import Path
 import os
 import re
+import socket
+import subprocess
 import time
 import warnings
 
@@ -51,6 +55,7 @@ from torch.utils.data import DataLoader, TensorDataset
 from urllib3.util.retry import Retry
 
 warnings.filterwarnings("ignore")
+socket.setdefaulttimeout(20)      # poistka pre akukolvek kniznicu bez vlastneho timeoutu
 torch.manual_seed(42)
 np.random.seed(42)
 torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
@@ -136,7 +141,7 @@ def log(msg):
 def make_session():
     s = requests.Session()
     retry = Retry(
-        total=3, connect=3, read=3, backoff_factor=1.5,
+        total=2, connect=2, read=0, status=2, backoff_factor=1.0,   # read=0: timeout sa NEopakuje, davka sa radsej rozdeli
         status_forcelist=[429, 500, 502, 503, 504],
         allowed_methods=frozenset(["GET", "POST"]),
         raise_on_status=False,
@@ -150,13 +155,35 @@ def make_session():
 
 SESSION = make_session()
 
+HTTP_TIMEOUT = (8, 20)        # (pripojenie, cakanie na data) - prisny limit pre KAZDE sietove volanie
+HTTP_TOTAL_CAP = 40.0         # s: maximalny celkovy cas jednej odpovede (aj ked data pomaly kvapkaju)
+FUTURE_TIMEOUT = 40           # s: limit na jednotlive future.result(...)
 
-def tap_csv(urls, adql, timeout=25):
-    """ADQL -> DataFrame. None = sluzba nedostupna/chyba, prazdny DataFrame = bez vysledku."""
+
+def http_request(method, url, **kw):
+    """requests s timeout=(8, 20) + celkovy strop 40 s na stiahnutie odpovede."""
+    kw.pop("timeout", None)
+    t0 = time.time()
+    r = SESSION.request(method, url, timeout=HTTP_TIMEOUT, stream=True, **kw)
+    try:
+        parts = []
+        for chunk in r.iter_content(chunk_size=65536):
+            parts.append(chunk)
+            if time.time() - t0 > HTTP_TOTAL_CAP:
+                raise requests.exceptions.ReadTimeout("prekroceny celkovy limit odpovede")
+        r._content = b"".join(parts)
+        r._content_consumed = True
+    finally:
+        r.close()
+    return r
+
+
+def tap_csv(urls, adql, timeout=None):
+    """ADQL -> DataFrame. None = sluzba nedostupna/chyba/timeout, prazdny DataFrame = bez vysledku."""
     payload = {"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "csv", "MAXREC": "100000", "QUERY": adql}
     for url in urls:
         try:
-            r = SESSION.post(url, data=payload, timeout=timeout)
+            r = http_request("POST", url, data=payload)
         except requests.RequestException:
             continue
         text = r.text.strip()
@@ -181,6 +208,14 @@ SBDB_WORKERS = 8
 SBDB_PAUSE = 0.05            # s, proti HTTP 429
 ROW_CAP = 1990               # ak dotaz vrati tolkoto riadkov, mohol byt orezany -> delit
 BATCH_TIMEOUT = 180
+CONE_LIMIT = 240             # s: strop na jeden cone_batch vratane rozdelovania (zvysok = FAILED)
+OUTER_FUTURE_TIMEOUT = CONE_LIMIT + 120
+CHECKPOINT_EVERY = int(os.getenv("CHECKPOINT_EVERY", "15000"))
+GIT_CHECKPOINT = os.getenv("GIT_CHECKPOINT", "0") == "1"      # v Actions = 1 (priebezny commit+push)
+MAX_PARTS_BEFORE_COMPACT = 40
+PARTS_DIR = BASE_DIR / ".cache_parts"
+FAILED_CSV = BASE_DIR / ".verification_failed.csv"
+FAILED_HEADER = ["cache_key", "reason", "attempts", "last_utc"]
 
 SBDB_POOL = ThreadPoolExecutor(max_workers=SBDB_WORKERS)
 TAP_POOL = ThreadPoolExecutor(max_workers=4 * PARALLEL_BATCHES)
@@ -292,13 +327,17 @@ def _store_matches(chunk, df, ra_col, dec_col, results):
         results[chunk[o][0]] = sub.sort_values("sep_as").reset_index(drop=True)
 
 
-def cone_batch(items, build_query, urls, ra_col, dec_col, timeout=BATCH_TIMEOUT):
+def cone_batch(items, build_query, urls, ra_col, dec_col, timeout=None):
     """items: [(key, ra, dec, rad_arcsec)] -> (results: key->DataFrame, failed: set(key)).
     Pri chybe/timeoute/orezani sa davka rekurzivne rozdeli (150 -> 30 -> 5 -> 1)."""
     results, failed = {}, set()
+    t_end = time.time() + CONE_LIMIT
 
     def solve(chunk):
-        df = tap_csv(urls, build_query(_or_clauses(chunk, ra_col, dec_col)), timeout=timeout)
+        if time.time() > t_end:               # casovy strop: zvysok sa oznaci ako zlyhany, beh sa neblokuje
+            failed.update(c[0] for c in chunk)
+            return
+        df = tap_csv(urls, build_query(_or_clauses(chunk, ra_col, dec_col)))
         truncated = df is not None and len(df) >= ROW_CAP
         if (df is None or truncated) and len(chunk) > 1:
             nxt = max([x for x in BATCH_SIZES if x < len(chunk)] or [1])
@@ -341,7 +380,7 @@ def verify_sso(obj_id):
         # ZTF alerty nemaju oznacenie ani cas pozorovania v CSV -> nemozno znovu overit
         return "NEW", "SSO_ZTF_NOT_RECHECKED", "N/A"
     try:
-        rs = SESSION.get(SBDB_URL, params={"sstr": name}, timeout=20)
+        rs = http_request("GET", SBDB_URL, params={"sstr": name})
     except requests.RequestException:
         return "FAILED", "SBDB_UNREACHABLE", "N/A"
     finally:
@@ -351,6 +390,17 @@ def verify_sso(obj_id):
     if rs.status_code == 404:
         return "NEW", "VERIFIED_NEW_SSO", "N/A"
     return "FAILED", f"SBDB_HTTP_{rs.status_code}", "N/A"
+
+
+def _safe_cone(fut, items):
+    """Vysledok cone_batch s casovym limitom; pri timeoute/chybe su vsetky objekty davky FAILED."""
+    try:
+        return fut.result(timeout=CONE_LIMIT + 60)
+    except (FuturesTimeout, TimeoutError):
+        log("[TAP davka prekrocila casovy limit - oznacujem ako zlyhanu]")
+    except Exception as e:
+        log(f"[TAP davka zlyhala: {e}]")
+    return {}, {c[0] for c in items}
 
 
 def _soft_update(kind, items, failed):
@@ -397,13 +447,13 @@ def verify_batch(recs):
         f_gaia = TAP_POOL.submit(cone_batch, gaia_items, q_gaia, GAIA_URLS, "ra", "dec")
         f_vsx = TAP_POOL.submit(cone_batch, vsx_items, q_vsx, VIZIER_URLS, "RAJ2000", "DEJ2000") if vsx_items else None
         f_toi = TAP_POOL.submit(cone_batch, toi_items, q_toi, TOI_URLS, "ra", "dec") if toi_items else None
-        sim_res, sim_fail = f_sim.result()
-        gaia_res, gaia_fail = f_gaia.result()
+        sim_res, sim_fail = _safe_cone(f_sim, sim_items)
+        gaia_res, gaia_fail = _safe_cone(f_gaia, gaia_items)
         if f_vsx:
-            vsx_res, vsx_fail = f_vsx.result()
+            vsx_res, vsx_fail = _safe_cone(f_vsx, vsx_items)
             _soft_update("vsx", vsx_items, vsx_fail)
         if f_toi:
-            toi_res, toi_fail = f_toi.result()
+            toi_res, toi_fail = _safe_cone(f_toi, toi_items)
             _soft_update("toi", toi_items, toi_fail)
 
     var_set, toi_set = set(var_idx), set(toi_idx)
@@ -473,53 +523,151 @@ def verify_batch(recs):
                 notes.append("TOI_OK")
         out[i] = ("NEW", "VERIFIED_NEW_UNCATALOGED" + (f"[{','.join(notes)}]" if notes else ""), sky)
 
+    # kazdy SBDB pozadavok ma strop 40 s; cakanie zahrna aj front vlakien (8 workerov)
+    t_end = time.time() + FUTURE_TIMEOUT + 2.0 * len(sso_futs)
     for i, f in sso_futs.items():
-        out[i] = f.result()
+        try:
+            out[i] = f.result(timeout=max(0.1, t_end - time.time()))
+        except (FuturesTimeout, TimeoutError):
+            out[i] = ("FAILED", "SBDB_TIMEOUT", "N/A")
+        except Exception:
+            out[i] = ("FAILED", "SBDB_ERROR", "N/A")
     return out
 
 
 # ----------------------------------------------------------------------
-# Cache (s expiraciou, priebezne pridavanie po kazdej davke)
+# Cache (casti po checkpointoch) + zoznam zlyhani + priebezny git checkpoint
 # ----------------------------------------------------------------------
-def load_cache():
-    if not CACHE_CSV.exists():
-        return {}
+_PART = {"path": None, "rows": 0, "n": 0}
+
+
+def _read_cache_df(path):
     try:
-        cdf = pd.read_csv(CACHE_CSV, dtype=str).fillna("")
+        df = pd.read_csv(path, dtype=str).fillna("")
     except Exception:
-        CACHE_CSV.unlink(missing_ok=True)
-        return {}
-    if not set(CACHE_HEADER) <= set(cdf.columns):
-        CACHE_CSV.unlink(missing_ok=True)       # stary format -> zacat nanovo
-        return {}
+        return None
+    return df if set(CACHE_HEADER) <= set(df.columns) else None
+
+
+def load_cache():
+    """Nacita hlavny subor aj vsetky casti (.cache_parts/part_*.csv); neskorsie riadky prepisu skorsie."""
+    files = []
+    if CACHE_CSV.exists():
+        files.append(CACHE_CSV)
+    if PARTS_DIR.exists():
+        files += sorted(PARTS_DIR.glob("part_*.csv"))
     cutoff = datetime.now(timezone.utc) - timedelta(days=CACHE_TTL_DAYS)
     out = {}
-    for r in cdf.to_dict("records"):            # neskorsie riadky prepisu skorsie
-        try:
-            ts = datetime.fromisoformat(r["checked_utc"])
-        except ValueError:
+    for f in files:
+        df = _read_cache_df(f)
+        if df is None:
+            if f == CACHE_CSV:
+                f.unlink(missing_ok=True)       # stary/poskodeny format -> zacat nanovo
             continue
-        if ts >= cutoff and r["state"] in ("NEW", "KNOWN"):
-            out[r["cache_key"]] = r
-        else:
-            out.pop(r["cache_key"], None)
+        for r in df.to_dict("records"):
+            try:
+                ts = datetime.fromisoformat(r["checked_utc"])
+            except ValueError:
+                continue
+            if ts >= cutoff and r["state"] in ("NEW", "KNOWN"):
+                out[r["cache_key"]] = r
+            else:
+                out.pop(r["cache_key"], None)
     return out
 
 
 def append_cache(entries):
+    """Priebezne pripisanie do aktualnej casti (maly subor vhodny pre git commit)."""
     if not entries:
         return
-    new_file = not CACHE_CSV.exists()
-    pd.DataFrame(entries, columns=CACHE_HEADER).to_csv(CACHE_CSV, mode="a", header=new_file, index=False)
+    PARTS_DIR.mkdir(parents=True, exist_ok=True)
+    if _PART["path"] is None:
+        _PART["n"] += 1
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+        _PART["path"] = PARTS_DIR / f"part_{stamp}_{_PART['n']:03d}.csv"
+        _PART["rows"] = 0
+    new_file = not _PART["path"].exists()
+    pd.DataFrame(entries, columns=CACHE_HEADER).to_csv(_PART["path"], mode="a", header=new_file, index=False)
+    _PART["rows"] += len(entries)
 
 
-def save_cache(cache):
-    """Zhutenie cache na konci behu (bez duplikatov a expirovanych)."""
-    if not cache:
+def rotate_part():
+    _PART["path"], _PART["rows"] = None, 0
+
+
+def compact_cache_if_needed(cache):
+    """Ked je casti prilis vela, zlucia sa do hlavneho suboru (inak by repo rastlo zbytocne)."""
+    parts = sorted(PARTS_DIR.glob("part_*.csv")) if PARTS_DIR.exists() else []
+    if len(parts) <= MAX_PARTS_BEFORE_COMPACT or not cache:
         return
     tmp = CACHE_CSV.with_suffix(".tmp")
     pd.DataFrame(list(cache.values()), columns=CACHE_HEADER).to_csv(tmp, index=False)
     tmp.replace(CACHE_CSV)
+    for f in parts:
+        f.unlink(missing_ok=True)
+    rotate_part()
+    log(f"Cache zhutena: {len(cache)} zaznamov, {len(parts)} casti zlucenych")
+
+
+def load_failed():
+    if not FAILED_CSV.exists():
+        return {}
+    try:
+        df = pd.read_csv(FAILED_CSV, dtype=str).fillna("")
+        if not set(FAILED_HEADER) <= set(df.columns):
+            return {}
+        return {r["cache_key"]: {"reason": r["reason"], "attempts": int(r["attempts"] or 0),
+                                 "last_utc": r["last_utc"]} for r in df.to_dict("records")}
+    except Exception:
+        return {}
+
+
+def save_failed(failed):
+    if not failed:
+        FAILED_CSV.unlink(missing_ok=True)
+        return
+    rows = [{"cache_key": k, **v} for k, v in failed.items()]
+    tmp = FAILED_CSV.with_suffix(".tmp")
+    pd.DataFrame(rows, columns=FAILED_HEADER).to_csv(tmp, index=False)
+    tmp.replace(FAILED_CSV)
+
+
+def _git(*args, timeout=180):
+    return subprocess.run(["git", *args], capture_output=True, text=True, timeout=timeout)
+
+
+def git_checkpoint(message):
+    """git add + commit + pull --rebase + push (s opakovanim). Chyba nikdy neukonci beh."""
+    if not GIT_CHECKPOINT:
+        return
+    try:
+        for path in (PARTS_DIR, FAILED_CSV):
+            if path.exists() or path == PARTS_DIR:
+                _git("add", "-A", "--", str(path))
+        if _git("diff", "--staged", "--quiet").returncode == 0:
+            return
+        c = _git("commit", "-q", "-m", message)
+        if c.returncode != 0:
+            log(f"[git commit zlyhal: {c.stderr.strip()[:150]}]")
+            return
+        branch = os.getenv("GITHUB_REF_NAME", "main")
+        for attempt in range(1, 5):
+            r1 = _git("pull", "--rebase", "--autostash", "origin", branch)
+            if r1.returncode == 0:
+                r2 = _git("push", "origin", f"HEAD:{branch}")
+                if r2.returncode == 0:
+                    log(f"[checkpoint pushnuty: {message}]")
+                    return
+            time.sleep(5 * attempt)
+        log("[checkpoint push zlyhal po 4 pokusoch - pokracujem, ulozi ho zaverecny krok]")
+    except Exception as e:
+        log(f"[git checkpoint chyba: {e}]")
+
+
+def checkpoint(failed_state, label):
+    save_failed(failed_state)
+    git_checkpoint(f"Neural Ranker checkpoint {label} [skip ci]")
+    rotate_part()
 
 
 # ----------------------------------------------------------------------
@@ -582,6 +730,8 @@ def read_inputs():
     frames, inventory = [], []
     for csv_path in sorted(BASE_DIR.rglob("*.csv")):
         rel = csv_path.relative_to(BASE_DIR).as_posix()
+        if any(part.startswith(".") for part in csv_path.relative_to(BASE_DIR).parts):
+            continue                       # skryte subory/priecinky (.cache_parts, cache ...) nie su vstup
         if PLOTS_DIR.name in csv_path.parts or OUTPUT_NAME_RE.match(csv_path.name) \
                 or EXTRA_EXCLUDE.search(rel):
             continue
@@ -742,31 +892,38 @@ def load_and_verify_all():
     skies = np.full(n, "N/A", dtype=object)
     pend_reason = np.full(n, "", dtype=object)
 
+    # --- NADVIAZANIE: cache (hlavny subor + casti) a zoznam predoslych zlyhani ---
     cache = load_cache()
+    failed_state = load_failed()
     keys = [f"{o}_{r:.4f}_{d:.4f}" for o, r, d in zip(combined["object_id"], combined["ra_deg"], combined["dec_deg"])]
-    todo = []
+    todo_new, todo_retry = [], []
     for i, k in enumerate(keys):
         c = cache.get(k)
         if c:
             states[i], reasons[i], skies[i] = c["state"], c["reason"], c["sky_clean"]
+            failed_state.pop(k, None)
+        elif k in failed_state:
+            todo_retry.append(i)          # v minulosti zlyhal/timeout -> az na koniec fronty
         else:
-            todo.append(i)
-    log(f"Cache: {n - len(todo)} uz overenych, {len(todo)} caka na online overenie "
-        f"(davky po {BATCH_SIZE}, {PARALLEL_BATCHES} paralelne)")
+            todo_new.append(i)
+    todo = todo_new + todo_retry
+    log(f"Nadviazanie: {n - len(todo)} uz overenych (cache), {len(todo_new)} novych neoverenych, "
+        f"{len(todo_retry)} s predoslou chybou (na konci fronty) | davky po {BATCH_SIZE}, "
+        f"{PARALLEL_BATCHES} paralelne")
 
     t0 = time.time()
     deadline = t0 + BUDGET_MIN * 60.0
-    stats = {"done": 0, "aborted": False}
+    state = {"aborted": False, "new_total": 0, "since_ckpt": 0, "ckpt_no": 0}
     now_iso = lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")
 
-    def process_queue(indices):
-        """Prejde frontu po skupinach davok. Vrati indexy, ktore zlyhali (siet/limit)."""
-        failed_idx, bad_groups = [], 0
+    def process_queue(indices, label):
+        """Prejde frontu po skupinach davok. Vrati indexy, ktore zlyhali (siet/timeout)."""
+        failed_idx, bad_groups, done = [], 0, 0
         step = BATCH_SIZE * PARALLEL_BATCHES
         for s0 in range(0, len(indices), step):
-            if stats["aborted"] or time.time() > deadline:
+            if state["aborted"] or time.time() > deadline:
                 for i in indices[s0:]:
-                    pend_reason[i] = "SERVICE_DOWN" if stats["aborted"] else "BUDGET_EXHAUSTED"
+                    pend_reason[i] = "SERVICE_DOWN" if state["aborted"] else "BUDGET_EXHAUSTED"
                 break
             group = indices[s0:s0 + step]
             chunks = [group[j:j + BATCH_SIZE] for j in range(0, len(group), BATCH_SIZE)]
@@ -774,45 +931,54 @@ def load_and_verify_all():
             entries, n_fail = [], 0
             for ch, fut in zip(chunks, futs):
                 try:
-                    res = fut.result()
-                except Exception as e:      # neocakavana chyba v davke -> vsetko ostane PENDING
+                    res = fut.result(timeout=OUTER_FUTURE_TIMEOUT)
+                except (FuturesTimeout, TimeoutError):
+                    log("[davka prekrocila casovy limit - objekty idu na koniec fronty]")
+                    res = [("FAILED", "BATCH_TIMEOUT", "N/A")] * len(ch)
+                except Exception as e:      # neocakavana chyba v davke -> objekty ostanu PENDING
                     log(f"[davka zlyhala: {e}]")
                     res = [("FAILED", "BATCH_EXCEPTION", "N/A")] * len(ch)
                 for i, (st, rs, sk) in zip(ch, res):
+                    k = keys[i]
                     if st == "FAILED":
                         pend_reason[i] = rs
                         failed_idx.append(i)
                         n_fail += 1
+                        prev = failed_state.get(k, {}).get("attempts", 0)
+                        failed_state[k] = {"reason": rs, "attempts": prev + 1, "last_utc": now_iso()}
                     else:
                         states[i], reasons[i], skies[i] = st, rs, sk
-                        entries.append({"cache_key": keys[i], "state": st, "reason": rs,
+                        entries.append({"cache_key": k, "state": st, "reason": rs,
                                         "sky_clean": sk, "checked_utc": now_iso()})
-                        cache[keys[i]] = entries[-1]
-            append_cache(entries)               # priebezne ulozenie po kazdej skupine davok
-            stats["done"] += len(group)
+                        cache[k] = entries[-1]
+                        failed_state.pop(k, None)
+            append_cache(entries)               # priebezne na disk po kazdej skupine davok
+            done += len(group)
+            state["new_total"] += len(entries)
+            state["since_ckpt"] += len(entries)
             el = time.time() - t0
-            rate = stats["done"] / el if el > 0 else 0.0
-            eta = (len(todo) - stats["done"]) / rate / 60.0 if rate > 0 else float("inf")
-            log(f"[{100.0 * min(stats['done'], len(todo)) / max(len(todo), 1):5.1f}%] "
-                f"{min(stats['done'], len(todo))}/{len(todo)} | {rate:.1f} obj/s | "
-                f"zostava ~{eta:.0f} min | zlyhane v skupine: {n_fail}")
+            rate = state["new_total"] / el if el > 0 else 0.0
+            eta = (len(indices) - done) / rate / 60.0 if rate > 0 else float("inf")
+            log(f"[{label} {100.0 * done / max(len(indices), 1):5.1f}%] {done}/{len(indices)} | "
+                f"{rate:.1f} obj/s | zostava ~{eta:.0f} min | zlyhane v skupine: {n_fail}")
             bad_groups = bad_groups + 1 if n_fail >= 0.9 * len(group) else 0
             if bad_groups >= 3:
                 log("!!! 3 skupiny za sebou prakticky bez odpovede - sluzby su nedostupne, koncim overovanie")
-                stats["aborted"] = True
+                state["aborted"] = True
+            if state["since_ckpt"] >= CHECKPOINT_EVERY:       # kazdych 15 000 novo overenych
+                state["ckpt_no"] += 1
+                checkpoint(failed_state, f"#{state['ckpt_no']} ({state['new_total']} overenych)")
+                state["since_ckpt"] = 0
         return failed_idx
 
-    failed = process_queue(todo)
-    for attempt in (1, 2):                      # opakovanie zlyhanych (cielom je PENDING = 0)
-        if failed and not stats["aborted"] and time.time() < deadline:
+    failed = process_queue(todo, "fronta")
+    for attempt in (1, 2):                      # opakovanie zlyhanych z tohto behu (cielom je PENDING = 0)
+        if failed and not state["aborted"] and time.time() < deadline:
             log(f"Opakujem {len(failed)} zlyhanych objektov (pokus {attempt})")
             time.sleep(20)
-            stats["done"] = 0
-            todo_backup = len(todo)
-            todo = failed
-            failed = process_queue(failed)
-            todo = list(range(todo_backup))      # len pre vypis percent
-    save_cache(cache)
+            failed = process_queue(failed, f"retry{attempt}")
+    save_failed(failed_state)
+    compact_cache_if_needed(cache)
 
     # ZTF pohybliive objekty sa nedaju znovu overit -> povodne 'zname' sa necha (konzervativne)
     for i in np.where(reasons == "SSO_ZTF_NOT_RECHECKED")[0]:
