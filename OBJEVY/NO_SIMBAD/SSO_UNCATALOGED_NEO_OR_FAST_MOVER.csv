@@ -1,0 +1,2 @@
+timestamp_utc,source_mission,category,object_id,ra_deg,dec_deg,mag,speed_arcsec_hr,eccentricity,inclination_deg,simbad_status,mpc_status,metrics
+2026-12-15T05:27:32.084639+00:00,ZTF_ALeRCE_SSO,UNCATALOGED_NEO_OR_FAST_MOVER,ZTF26acmbubc,57.4947302,26.655501,20.03,122.85,,,NONE,UNCATALOGED_MPC,speed=122.9 arcsec/hr | ndet=2 | span=0.000d | MPC=UNCATALOGED_MPC
