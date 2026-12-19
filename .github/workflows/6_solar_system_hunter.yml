@@ -97,4 +97,3 @@ jobs:
           if [ "$pushed" != "1" ]; then
             echo "::error::Nepodarilo sa pushnut zmeny."
             exit 1
-          fi
