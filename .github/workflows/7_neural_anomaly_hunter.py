@@ -1,28 +1,4 @@
-#!/usr/bin/env python3
-"""
-MODUL 7: Overenie + Beta-VAE / IsolationForest zebricek + publikacne grafy.
 
-Vstup : VSETKY CSV pod OBJEVY/ (NO_SIMBAD, KNOWN, SIMBAD_MATCH, RAW_*, TEST_*, *_ALL.csv ...).
-        Povodne zaradenie do priecinka sa ignoruje - kazdy objekt sa overi znova a
-        vysledok sa porovna s povodnym oznacenim (RECLASSIFICATION_REPORT.csv).
-Vystup: OBJEVY/MASTER_NEURAL_RANKED_NO_SIMBAD.csv   zebricek overenych novych objektov
-        OBJEVY/REJECTED_KNOWN.csv                   co a preco sa vyradilo ako znamy objekt
-        OBJEVY/PENDING_CHECK.csv                    co sa nepodarilo overit (siet/limit) -> nabuduce
-        OBJEVY/RECLASSIFICATION_REPORT.csv          povodne oznacenie vs. vysledok overenia (VSETKY objekty)
-        OBJEVY/INPUT_INVENTORY.csv                  ktore subory sa precitali / preskocili a preco
-        OBJEVY/SUMMARY_NEURAL.md                    top N prehlad
-        OBJEVY/PLOTS_ZENODO_AMAVET/*.png            300 DPI grafy
-
-Premenne prostredia (volitelne):
-  VERIFY_BUDGET_MIN (310) max. cas na online overovanie
-  BATCH_SIZE (150)        objektov v jednom hromadnom TAP dotaze
-  CHECKPOINT_EVERY (15000) po kolkych novo overenych sa robi commit+push (GIT_CHECKPOINT=1)
-  PARALLEL_BATCHES (3)    kolko davok bezi sucasne
-  SOFT_CHECKS (1)         VSX + TOI
-  CACHE_TTL_DAYS    (14)  ako dlho platí vysledok overenia
-  TOP_N             (25)
-  OBS_DEC_MIN       (-10) deklinacia, od ktorej je objekt dobre pozorovatelny zo Slovenska
-"""
 
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
