@@ -1,6 +1,6 @@
 # Neural Ranker - suhrn
 
-- Aktualizovane: 2026-12-19T13:15:28+00:00
+- Aktualizovane: 2026-12-19T17:41:40+00:00
 - Overene nove kandidaty: **196581**
 - Vyradene ako zname: 129783
 - Neoverene (cakaju na dalsi beh): 12625
