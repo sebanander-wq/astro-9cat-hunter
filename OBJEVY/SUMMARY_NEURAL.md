@@ -1,17 +1,17 @@
 # Neural Ranker - suhrn
 
-- Aktualizovane: 2026-12-22T01:23:53+00:00
+- Aktualizovane: 2026-12-22T15:02:11+00:00
 - Overene nove kandidaty: **224074**
-- Vyradene ako zname: 146402
-- Neoverene (cakaju na dalsi beh): 38543
+- Vyradene ako zname: 146400
+- Neoverene (cakaju na dalsi beh): 43693
 
 ## Prehodnotenie podla povodneho zaradenia
 
 | zmena | pocet | vyznam |
 |---|---|---|
 | PROMOTED_TO_NEW | 220872 | bolo v KNOWN/SIMBAD_MATCH, ale overenie nenaslo nic -> skontrolovat |
-| CONFIRMED_KNOWN | 146049 | zaradene ako zname a overenie to potvrdilo |
-| PENDING | 38543 | zatial neoverene |
+| CONFIRMED_KNOWN | 146047 | zaradene ako zname a overenie to potvrdilo |
+| PENDING | 43693 | zatial neoverene |
 | CONFIRMED_NEW | 3202 | zaradene ako nove a overenie to potvrdilo |
 | DEMOTED_TO_KNOWN | 347 | bolo v NO_SIMBAD, ale existuje v katalogoch -> nie je objav |
 | LABEL_CONFLICT_NOW_KNOWN | 6 | ten isty objekt bol v KNOWN aj NO_SIMBAD; teraz vychadza ako znamy |
@@ -34,9 +34,9 @@
 | 12 | ISOLATED_BH | 99.9 | POS_308.64347_-27.21202 | 308.6435 | -27.2120 | VERIFIED_NEW_UNCATALOGED | SIMBAD_MATCH | ruwe |
 | 13 | ISOLATED_BH | 99.9 | POS_48.28516_+52.55463 | 48.2852 | 52.5546 | VERIFIED_NEW_UNCATALOGED | SIMBAD_MATCH | vt_km_s |
 | 14 | ISOLATED_BH | 99.9 | POS_227.33237_-37.26749 | 227.3324 | -37.2675 | VERIFIED_NEW_UNCATALOGED | SIMBAD_MATCH | ruwe |
-| 15 | ISOLATED_BH | 99.9 | POS_94.86124_+30.74875 | 94.8612 | 30.7488 | VERIFIED_NEW_UNCATALOGED | SIMBAD_MATCH | ruwe |
-| 16 | ISOLATED_BH | 99.9 | POS_95.87130_+31.58113 | 95.8713 | 31.5811 | VERIFIED_NEW_UNCATALOGED | SIMBAD_MATCH | ruwe |
-| 17 | ISOLATED_BH | 99.9 | POS_141.50569_+29.82180 | 141.5057 | 29.8218 | VERIFIED_NEW_UNCATALOGED | SIMBAD_MATCH | ruwe |
+| 15 | ISOLATED_BH | 99.9 | POS_95.87130_+31.58113 | 95.8713 | 31.5811 | VERIFIED_NEW_UNCATALOGED | SIMBAD_MATCH | ruwe |
+| 16 | ISOLATED_BH | 99.9 | POS_141.50569_+29.82180 | 141.5057 | 29.8218 | VERIFIED_NEW_UNCATALOGED | SIMBAD_MATCH | ruwe |
+| 17 | ISOLATED_BH | 99.9 | POS_55.93475_+27.81284 | 55.9347 | 27.8128 | VERIFIED_NEW_UNCATALOGED | SIMBAD_MATCH | vt_km_s |
 | 18 | ISOLATED_BH | 99.9 | POS_155.63566_+41.94285 | 155.6357 | 41.9429 | VERIFIED_NEW_UNCATALOGED | SIMBAD_MATCH | ruwe |
 | 19 | ISOLATED_BH | 99.9 | POS_325.82327_+68.21670 | 325.8233 | 68.2167 | VERIFIED_NEW_UNCATALOGED | SIMBAD_MATCH | vt_km_s |
 | 20 | ISOLATED_BH | 99.9 | POS_220.23800_+14.72023 | 220.2380 | 14.7202 | VERIFIED_NEW_UNCATALOGED | SIMBAD_MATCH | ruwe |
