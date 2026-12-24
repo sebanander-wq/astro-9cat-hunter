@@ -1,9 +1,9 @@
 # Neural Ranker - suhrn
 
-- Aktualizovane: 2026-12-24T07:13:39+00:00
+- Aktualizovane: 2026-12-24T14:54:33+00:00
 - Overene nove kandidaty: **226102**
 - Vyradene ako zname: 147389
-- Neoverene (cakaju na dalsi beh): 69382
+- Neoverene (cakaju na dalsi beh): 75097
 
 ## Prehodnotenie podla povodneho zaradenia
 
@@ -11,7 +11,7 @@
 |---|---|---|
 | PROMOTED_TO_NEW | 222914 | bolo v KNOWN/SIMBAD_MATCH, ale overenie nenaslo nic -> skontrolovat |
 | CONFIRMED_KNOWN | 147036 | zaradene ako zname a overenie to potvrdilo |
-| PENDING | 69382 | zatial neoverene |
+| PENDING | 75097 | zatial neoverene |
 | CONFIRMED_NEW | 3187 | zaradene ako nove a overenie to potvrdilo |
 | DEMOTED_TO_KNOWN | 346 | bolo v NO_SIMBAD, ale existuje v katalogoch -> nie je objav |
 | LABEL_CONFLICT_NOW_KNOWN | 7 | ten isty objekt bol v KNOWN aj NO_SIMBAD; teraz vychadza ako znamy |
